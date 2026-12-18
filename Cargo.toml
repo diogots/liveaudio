@@ -1,0 +1,32 @@
+[package]
+name = "liveaudio"
+version = "0.1.0"
+edition = "2021"
+description = "Low-latency native desktop VS player (L = Click/Guide, R = VS mono) for live shows"
+
+[dependencies]
+eframe = "0.31"
+rfd = "0.15"
+rtrb = "0.3"
+rubato = "0.16"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+symphonia = { version = "0.5", features = ["all-codecs", "all-formats"] }
+
+[target.'cfg(windows)'.dependencies]
+wasapi = "0.17"
+windows = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Power",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
