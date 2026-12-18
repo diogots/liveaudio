@@ -2,6 +2,8 @@
 name = "liveaudio"
 version = "1.0.0"
 edition = "2021"
+authors = ["Diogo Tavares <tavareko@gmail.com>"]
+license-file = "LICENSE"
 description = "Low-latency native desktop VS player (L = Click/Guide, R = VS mono) for live shows"
 
 [dependencies]

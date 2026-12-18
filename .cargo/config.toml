@@ -1,0 +1,4 @@
+[target.x86_64-pc-windows-msvc]
+# Statically link the MSVC C runtime (VCRUNTIME140 / UCRT) so liveaudio.exe runs
+# on any clean Windows 10/11 x64 PC without installing VC++ Redistributable.
+rustflags = ["-C", "target-feature=+crt-static"]

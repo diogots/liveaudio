@@ -28,3 +28,11 @@ cargo build --release
 - [Especificação de Requisitos (ERS)](./docs/REQUISITOS.md)
 - [Guia Rápido de Palco & Soundcheck](./docs/GUIA_DE_PALCO.md)
 - Skills de engenharia e QA de áudio do workspace em `.agents/skills/`
+
+## Licença (Dual License: GPLv3 + Comercial)
+
+Copyright (c) 2026 Diogo Tavares.
+
+O **LiveAudio** é disponibilizado sob **Licenciamento Dual**:
+- **Open Source (Gratuito)**: [GNU General Public License v3.0 (GPLv3)](./LICENSE) — livre para uso, estudo e modificação desde que obras derivadas distribuídas permaneçam abertas sob GPLv3.
+- **Comercial / Código Fechado**: veja [COMMERCIAL_LICENSE.md](./COMMERCIAL_LICENSE.md) para incorporar em produtos proprietários ou contratar customizações sem as obrigações de copyleft da GPLv3.
