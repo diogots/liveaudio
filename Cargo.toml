@@ -1,6 +1,6 @@
 [package]
 name = "liveaudio"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "Low-latency native desktop VS player (L = Click/Guide, R = VS mono) for live shows"
 

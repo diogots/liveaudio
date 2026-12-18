@@ -512,4 +512,72 @@ mod tests {
         assert_eq!(ol, 0.0);
         assert_eq!(or, 0.0);
     }
+
+    #[test]
+    fn test_soak_rt_budget_and_numerical_stability() {
+        use std::time::Instant;
+
+        let sr = 48_000usize;
+        let block_size = 256usize;
+        // Full 30-minute soak (86.4M frames) in --release; 1-minute fast check in debug builds.
+        let soak_seconds = if cfg!(debug_assertions) { 60 } else { 30 * 60 };
+        let total_blocks = (sr * soak_seconds) / block_size;
+        let block_budget_us = (block_size as f64 / sr as f64) * 1_000_000.0; // 5333.3 us
+
+        let mut proc = SplitLrProcessor::new(sr as u32);
+        proc.start_play();
+
+        let mut phase_l = 0.0f32;
+        let mut phase_r = 0.0f32;
+        let inc_l = TAU * 1000.0 / sr as f32;
+        let inc_r = TAU * 440.0 / sr as f32;
+
+        let start = Instant::now();
+        let mut max_r = 0.0f32;
+
+        for blk in 0..total_blocks {
+            // Periodically exercise live gain changes, seeks, mutes, and restarts.
+            match blk % 4096 {
+                1000 => proc.set_gain_r(1.5), // Push R into PA safety limiter
+                1500 => proc.trigger_seek_micro_fade(),
+                2000 => proc.set_mute_l(true),
+                2100 => proc.set_mute_l(false),
+                2500 => proc.set_gain_r(1.0),
+                _ => {}
+            }
+
+            for _ in 0..block_size {
+                let in_l = phase_l.sin() * 0.9;
+                let in_r = phase_r.sin() * 0.95;
+                phase_l += inc_l;
+                if phase_l >= TAU {
+                    phase_l -= TAU;
+                }
+                phase_r += inc_r;
+                if phase_r >= TAU {
+                    phase_r -= TAU;
+                }
+
+                let (ol, or, _) = proc.process_frame(in_l, in_r);
+                assert!(ol.is_finite() && or.is_finite(), "Non-finite output in soak test");
+                max_r = max_r.max(or.abs());
+            }
+        }
+
+        let elapsed_us = start.elapsed().as_secs_f64() * 1_000_000.0;
+        let avg_block_us = elapsed_us / total_blocks as f64;
+        let avg_load_pct = (avg_block_us / block_budget_us) * 100.0;
+
+        assert!(
+            max_r <= VS_LIMITER_CEILING + 1e-5,
+            "VS (R) exceeded -1.0 dBFS ceiling during soak: {max_r}"
+        );
+        // Verify Release DSP stays way below 30% of the 5.33 ms hardware period (typically < 1%).
+        if !cfg!(debug_assertions) {
+            assert!(
+                avg_load_pct < 10.0,
+                "Release DSP soak CPU load too high: {avg_load_pct:.2}% ({avg_block_us:.1} us/block)"
+            );
+        }
+    }
 }
