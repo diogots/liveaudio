@@ -1,10 +1,12 @@
 <div align="center">
 
-# 🎚️ LIVEAUDIO
+<img src="./assets/liveaudio-logo.png" alt="LiveAudio Logo" width="96" />
+
+# LIVEAUDIO
 
 ### Player Desktop Nativo em Rust para Disparo de VS em Show (`L = Click/Guia` | `R = VS Mono`)
 
-**Zero travamentos • Zero estalos • Zero vazamento de Click no PA • Executável único de 8,1 MB**
+**Zero travamentos • Zero estalos • Zero vazamento de Click no PA • Executável único de 8,3 MB**
 
 [![Release](https://img.shields.io/github/v/release/diogots/liveaudio?style=for-the-badge&color=22c55e&label=Download)](https://github.com/diogots/liveaudio/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows_10%2F11-x64_Standalone-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/diogots/liveaudio/releases/latest)
@@ -14,7 +16,7 @@
 
 <br/>
 
-[**⬇️ Baixar `liveaudio.exe` (v1.0.0 — 100% Portátil)**](https://github.com/diogots/liveaudio/releases/latest) • [**📖 Guia Rápido de Palco**](./docs/GUIA_DE_PALCO.md) • [**📋 Requisitos & Regras**](./docs/REQUISITOS.md) • [**💼 Licença Comercial**](./COMMERCIAL_LICENSE.md)
+[**⬇️ Baixar `liveaudio.exe` (v1.0.1 — 100% Portátil)**](https://github.com/diogots/liveaudio/releases/latest) • [**📖 Guia Rápido de Palco**](./docs/GUIA_DE_PALCO.md) • [**📋 Requisitos & Regras**](./docs/REQUISITOS.md) • [**💼 Licença Comercial**](./COMMERCIAL_LICENSE.md)
 
 </div>
 
@@ -33,7 +35,7 @@ O **LiveAudio** foi construído do zero em **Rust nativo** com uma única obsess
 | **Segurar fila pro cantor falar** | ❌ | ❌ Manual | ✅ **Botão `ESPERAR / ▶ RETOMAR` (1 toque)** |
 | **Formatos `WMA`, `MP3`, `WAV`, `FLAC`, `M4A`** | ✅ | ⚠️ Sem WMA nativo | ✅ **Todos nativos (incl. WMA via Media Foundation)** |
 | **Proteção de PA contra clipping** | ❌ | ⚠️ Plugin manual | ✅ **Limiter `-1 dBFS` exclusivo no Canal R (VS)** |
-| **Peso / Instalação no PC de palco** | Instalador + DLLs | Gigabytes + Licença | ✅ **1 único `.exe` portátil de 8,1 MB** |
+| **Peso / Instalação no PC de palco** | Instalador + DLLs | Gigabytes + Licença | ✅ **1 único `.exe` portátil de 8,3 MB** |
 | **Uso de CPU Real-Time (48 kHz / 256 frames)** | Instável | Alto | ✅ **`~1,6%` RT CPU • `0 XRUNs`** |
 
 ---
@@ -76,7 +78,7 @@ Compilado com **`+crt-static`** (sem nem exigir `VCRUNTIME140.dll`). Copie somen
 
 ## ⬇️ Download e Uso Rápido
 
-1. Baixe **`liveaudio.exe`** na página de [**Releases (v1.0.0)**](https://github.com/diogots/liveaudio/releases/latest).
+1. Baixe **`liveaudio.exe`** na página de [**Releases (v1.0.1)**](https://github.com/diogots/liveaudio/releases/latest).
 2. Execute o `liveaudio.exe` *(na 1ª vez em outro PC, se o Windows SmartScreen aparecer, clique em **Mais informações → Executar assim mesmo**)*.
 3. Selecione sua placa em **WASAPI Exclusive**, confira o cabeamento com **`TESTAR L (CLICK)`** e **`TESTAR R (VS)`** e adicione suas músicas (`.wav`, `.flac`, `.mp3`, `.wma`, `.m4a`).
 

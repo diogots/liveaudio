@@ -415,47 +415,105 @@ pub fn draw_vu_meter(ui: &mut egui::Ui, label: &str, peak: f32, clipped: bool, a
     );
 }
 
-/// Generate a crisp 32x32 RGBA window/taskbar icon (blue L bar + green R bar on dark badge).
+/// Signed distance to an axis-aligned rounded box centered at `(cx, cy)`.
+fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let dx = (px - cx).abs() - (hx - r);
+    let dy = (py - cy).abs() - (hy - r);
+    dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r
+}
+
+#[inline]
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn sample_app_icon(u: f32, v: f32) -> [f32; 4] {
+    let d_badge = sd_rounded_box(u, v, 0.5, 0.5, 0.46875, 0.46875, 0.145);
+    if d_badge > 0.0 {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
+
+    // Dark stage slate with subtle vertical depth (matches assets/liveaudio.ico)
+    let mut col = [
+        lerp_f32(28.0 / 255.0, 18.0 / 255.0, v),
+        lerp_f32(33.0 / 255.0, 22.0 / 255.0, v),
+        lerp_f32(44.0 / 255.0, 30.0 / 255.0, v),
+        1.0,
+    ];
+
+    // Subtle outer border inside the badge
+    if d_badge > -0.036 {
+        col = [
+            lerp_f32(92.0 / 255.0, 66.0 / 255.0, v),
+            lerp_f32(104.0 / 255.0, 76.0 / 255.0, v),
+            lerp_f32(128.0 / 255.0, 96.0 / 255.0, v),
+            1.0,
+        ];
+    }
+
+    // Left blue click bar (L = Click/Guide)
+    if sd_rounded_box(u, v, 0.3125, 0.515625, 0.125, 0.296875, 0.042) <= 0.0 {
+        let t = ((v - 0.21875) / 0.59375).clamp(0.0, 1.0);
+        col = [
+            lerp_f32(72.0 / 255.0, 42.0 / 255.0, t),
+            lerp_f32(195.0 / 255.0, 158.0 / 255.0, t),
+            lerp_f32(255.0 / 255.0, 242.0 / 255.0, t),
+            1.0,
+        ];
+    }
+
+    // Right green VS bar (R = VS Mono)
+    if sd_rounded_box(u, v, 0.6875, 0.578125, 0.125, 0.234375, 0.042) <= 0.0 {
+        let t = ((v - 0.34375) / 0.46875).clamp(0.0, 1.0);
+        col = [
+            lerp_f32(78.0 / 255.0, 46.0 / 255.0, t),
+            lerp_f32(232.0 / 255.0, 198.0 / 255.0, t),
+            lerp_f32(142.0 / 255.0, 110.0 / 255.0, t),
+            1.0,
+        ];
+    }
+
+    col
+}
+
+/// Generate a crisp 64x64 anti-aliased RGBA window/taskbar icon matching `assets/liveaudio.ico`.
 pub fn generate_app_icon() -> egui::IconData {
-    let w = 32usize;
-    let h = 32usize;
-    let mut rgba = vec![0u8; w * h * 4];
+    const SIZE: usize = 64;
+    const SS: usize = 4;
+    const INV_N: f32 = 1.0 / ((SS * SS) as f32);
 
-    for y in 0..h {
-        for x in 0..w {
-            let idx = (y * w + x) * 4;
-            // Rounded dark badge background
-            let dx = (x as f32 - 15.5).abs();
-            let dy = (y as f32 - 15.5).abs();
-            let inside_badge = dx <= 14.5 && dy <= 14.5 && !(dx > 11.5 && dy > 11.5 && (dx - 11.5).hypot(dy - 11.5) > 3.5);
-            if !inside_badge {
-                rgba[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0]);
-                continue;
+    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let (mut ar, mut ag, mut ab, mut aa) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for sy in 0..SS {
+                let v = (y as f32 + (sy as f32 + 0.5) / SS as f32) / SIZE as f32;
+                for sx in 0..SS {
+                    let u = (x as f32 + (sx as f32 + 0.5) / SS as f32) / SIZE as f32;
+                    let [r, g, b, a] = sample_app_icon(u, v);
+                    ar += r * a;
+                    ag += g * a;
+                    ab += b * a;
+                    aa += a;
+                }
             }
-
-            // Default dark stage slate
-            let mut color = [22u8, 26, 34, 255];
-
-            // Left blue click bar (x: 6..13, y: 7..25)
-            if (6..=13).contains(&x) && (7..=25).contains(&y) {
-                color = [55, 175, 250, 255];
-            }
-            // Right green VS bar (x: 18..25, y: 11..25)
-            if (18..=25).contains(&x) && (11..=25).contains(&y) {
-                color = [60, 215, 125, 255];
-            }
-            // Subtle border
-            if x == 1 || x == 30 || y == 1 || y == 30 {
-                color = [75, 85, 105, 255];
-            }
-
-            rgba[idx..idx + 4].copy_from_slice(&color);
+            aa *= INV_N;
+            let (r, g, b) = if aa > 1e-6 {
+                ((ar * INV_N) / aa, (ag * INV_N) / aa, (ab * INV_N) / aa)
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+            let idx = (y * SIZE + x) * 4;
+            rgba[idx] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
+            rgba[idx + 1] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
+            rgba[idx + 2] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
+            rgba[idx + 3] = (aa * 255.0).round().clamp(0.0, 255.0) as u8;
         }
     }
 
     egui::IconData {
         rgba,
-        width: w as u32,
-        height: h as u32,
+        width: SIZE as u32,
+        height: SIZE as u32,
     }
 }
