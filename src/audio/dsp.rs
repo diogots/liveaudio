@@ -262,6 +262,14 @@ impl SplitLrProcessor {
         self.transport_ramp.start_ramp(1.0, 10.0, self.sample_rate);
     }
 
+    /// Apply a short 6 ms cosine fade-in from silence after a live seek to avoid pops.
+    pub fn trigger_seek_micro_fade(&mut self) {
+        if self.transport_state == TransportState::Playing {
+            self.transport_ramp = CosineRamp::new(0.0);
+            self.transport_ramp.start_ramp(1.0, 6.0, self.sample_rate);
+        }
+    }
+
     pub fn trigger_stop(&mut self) {
         if self.transport_state == TransportState::Stopped {
             return;

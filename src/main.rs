@@ -2,28 +2,34 @@
 
 //! LiveAudio — Hard-Real-Time Desktop VS Player (L = Click/Guide, R = VS Mono).
 //!
-//! Features implemented (M1 + M2):
-//! - Windows Single-Instance (Singleton) with local IPC forwarding from Explorer ("Open with").
-//! - Execution Queue / Setlist obeying RN-02:
-//!     * If STOPPED: opening/adding/clicking a song starts playback immediately.
-//!     * If PLAYING: never interrupts current track — queues as Up Next and preloads in RAM.
-//! - Native decoding of WAV, FLAC, MP3, M4A, OGG (symphonia) + WMA (Windows Media Foundation).
-//! - Hard-real-time WASAPI Exclusive / Shared engine with strict L/R isolation, click-free ramps,
-//!   PA safety limiter on R (-1.0 dBFS), Soundcheck Testar L/R, and atomic JSON setlist save/load.
+//! Milestone M3 Stage Interface + Full M1/M2 Engine:
+//! - 50/50 2-column stage grid: Left = Execution/Soundcheck/Mixer, Right = Setlist/Queue.
+//! - Interactive click/drag seek scrubber with click-free RT micro-fade.
+//! - "ESPERAR / ▶ RETOMAR" button to hold auto-advance while the singer talks, then resume with 1 tap.
+//! - Crisp vector icons on all setlist controls + per-song Stop/Segue toggle + Stage Lock.
+//! - Windows Single-Instance (Singleton) + Explorer IPC + native WAV/FLAC/MP3/M4A/WMA decoding.
+//! - Persistent preferences in `%LOCALAPPDATA%\LiveAudio\config.json`.
 
 mod audio;
+mod config;
 mod decoder;
 mod ipc;
 mod setlist;
+mod ui_widgets;
 
 use crate::audio::engine::{list_output_devices, set_show_awake_guard, AudioEngine};
 use crate::audio::{
-    db_to_linear, linear_to_dbfs, AudioCommand, DecodedTrack, OutputDeviceInfo, TestToneChannel,
-    TransportState, WasapiMode,
+    db_to_linear, AudioCommand, DecodedTrack, OutputDeviceInfo, TestToneChannel, TransportState,
+    WasapiMode,
 };
+use crate::config::AppConfig;
 use crate::ipc::{InstanceRole, IpcEvent, SingleInstanceGuard};
 use crate::setlist::{EndBehavior, QueueAction, ShowQueue};
-use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
+use crate::ui_widgets::{
+    draw_seek_scrubber, draw_vu_meter, generate_app_icon, vector_icon_button, vector_text_button,
+    IconKind,
+};
+use eframe::egui::{self, Color32, RichText, Vec2};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -64,12 +70,15 @@ struct LiveAudioApp {
     engine: Option<AudioEngine>,
     engine_status_msg: String,
     show_soundcheck_panel: bool,
+    stage_locked: bool,
 
     queue: ShowQueue,
+    last_setlist_path: Option<PathBuf>,
     decoded_cache: HashMap<PathBuf, Arc<DecodedTrack>>,
     cache_order: VecDeque<PathBuf>,
     decoding_entry_ids: Vec<u64>,
     last_finished_seq: u64,
+    scrub_preview: Option<f32>,
 
     decode_tx: Sender<DecodeRequest>,
     decode_rx: Receiver<DecodeResponse>,
@@ -91,12 +100,20 @@ impl LiveAudioApp {
     ) -> Self {
         set_show_awake_guard(true);
 
+        let saved_cfg = AppConfig::load();
         let devices = list_output_devices().unwrap_or_default();
-        let selected_device_id = devices
-            .iter()
-            .find(|d| d.is_default)
-            .or_else(|| devices.first())
-            .map(|d| d.id.clone());
+
+        // Restore previously saved device if still connected; otherwise use system default.
+        let selected_device_id = saved_cfg
+            .selected_device_id
+            .filter(|id| devices.iter().any(|d| &d.id == id))
+            .or_else(|| {
+                devices
+                    .iter()
+                    .find(|d| d.is_default)
+                    .or_else(|| devices.first())
+                    .map(|d| d.id.clone())
+            });
 
         let (decode_tx, worker_rx) = mpsc::channel::<DecodeRequest>();
         let (worker_tx, decode_rx) = mpsc::channel::<DecodeResponse>();
@@ -120,25 +137,31 @@ impl LiveAudioApp {
             })
             .expect("Failed to spawn decoder worker thread");
 
+        let mut queue = ShowQueue::default();
+        queue.default_end_behavior = saved_cfg.default_end_behavior;
+
         let mut app = Self {
             _single_instance_guard: guard,
             ipc_rx,
             devices,
             selected_device_id,
-            selected_mode: WasapiMode::Exclusive,
+            selected_mode: saved_cfg.wasapi_mode,
             engine: None,
             engine_status_msg: String::new(),
-            show_soundcheck_panel: true,
-            queue: ShowQueue::default(),
+            show_soundcheck_panel: saved_cfg.show_soundcheck_panel,
+            stage_locked: false,
+            queue,
+            last_setlist_path: saved_cfg.last_setlist_path,
             decoded_cache: HashMap::new(),
             cache_order: VecDeque::new(),
             decoding_entry_ids: Vec::new(),
             last_finished_seq: 0,
+            scrub_preview: None,
             decode_tx,
             decode_rx,
             last_error: None,
-            gain_l_db: 0.0,
-            gain_r_db: 0.0,
+            gain_l_db: saved_cfg.gain_l_db,
+            gain_r_db: saved_cfg.gain_r_db,
             mute_l: false,
             mute_r: false,
             test_tone: TestToneChannel::Off,
@@ -147,12 +170,32 @@ impl LiveAudioApp {
 
         app.restart_engine();
 
-        // Process any files passed via Windows Explorer ("Open with" / double-click) at startup.
+        // If launched with files from Explorer ("Open with"), handle them immediately;
+        // otherwise, restore the last saved setlist in STOPPED state if present.
         if !initial_cli_files.is_empty() {
             app.handle_incoming_files(initial_cli_files);
+        } else if let Some(ref setlist_path) = app.last_setlist_path.clone() {
+            if setlist_path.is_file() {
+                if let Ok(action) = app.queue.load_from_file(setlist_path) {
+                    app.execute_queue_action(action);
+                }
+            }
         }
 
         app
+    }
+
+    fn persist_config(&self) {
+        AppConfig {
+            selected_device_id: self.selected_device_id.clone(),
+            wasapi_mode: self.selected_mode,
+            gain_l_db: self.gain_l_db,
+            gain_r_db: self.gain_r_db,
+            default_end_behavior: self.queue.default_end_behavior,
+            show_soundcheck_panel: self.show_soundcheck_panel,
+            last_setlist_path: self.last_setlist_path.clone(),
+        }
+        .save();
     }
 
     fn current_sample_rate(&self) -> u32 {
@@ -231,6 +274,8 @@ impl LiveAudioApp {
             if !self.is_actively_playing() {
                 match self.queue.load_from_file(setlist_path) {
                     Ok(action) => {
+                        self.last_setlist_path = Some(setlist_path.clone());
+                        self.persist_config();
                         self.last_error = None;
                         self.execute_queue_action(action);
                     }
@@ -254,10 +299,12 @@ impl LiveAudioApp {
         match action {
             QueueAction::None => {}
             QueueAction::LoadAndPlay(idx) => {
+                self.scrub_preview = None;
                 self.dispatch_entry_load(idx, DecodePurpose::PlayNow);
                 self.preload_upcoming_after(idx);
             }
             QueueAction::LoadArmed(idx) => {
+                self.scrub_preview = None;
                 self.dispatch_entry_load(idx, DecodePurpose::ArmOnly);
                 self.preload_upcoming_after(idx);
             }
@@ -311,7 +358,6 @@ impl LiveAudioApp {
             return;
         }
 
-        // Background decode path (never blocks UI or audio callback).
         if !self.decoding_entry_ids.contains(&entry_id) {
             self.decoding_entry_ids.push(entry_id);
         }
@@ -330,7 +376,6 @@ impl LiveAudioApp {
         }
         self.decoded_cache.insert(path, track);
 
-        // Evict oldest cached tracks beyond MAX_DECODED_CACHE (never evicts active/next).
         let keep_cur = self.queue.current_entry().map(|e| e.path.clone());
         let keep_next = self.queue.next_entry().map(|e| e.path.clone());
 
@@ -437,6 +482,16 @@ impl LiveAudioApp {
             return;
         }
         if state == TransportState::Stopped {
+            self.queue.waiting_for_resume = false;
+            if let Some(eng) = &mut self.engine {
+                // If user already scrubbed to a specific position on the armed track, play from there!
+                let snap = eng.telemetry();
+                if snap.total_frames > 0 && snap.position_frames > 0 && snap.position_frames < snap.total_frames {
+                    self.test_tone = TestToneChannel::Off;
+                    eng.send(AudioCommand::Play);
+                    return;
+                }
+            }
             if let Some(cur_idx) = self.queue.current_index {
                 self.execute_queue_action(QueueAction::LoadAndPlay(cur_idx));
             }
@@ -451,6 +506,7 @@ impl LiveAudioApp {
         }
         let mut play_stop = false;
         let mut panic = false;
+        let mut toggle_hold = false;
         let mut next = false;
         let mut prev = false;
         let mut toggle_mute_l = false;
@@ -461,6 +517,8 @@ impl LiveAudioApp {
                 panic = true;
             } else if i.key_pressed(egui::Key::Space) {
                 play_stop = true;
+            } else if i.key_pressed(egui::Key::H) || i.key_pressed(egui::Key::P) {
+                toggle_hold = true;
             } else if i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::ArrowDown) {
                 next = true;
             } else if i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::ArrowUp) {
@@ -474,18 +532,23 @@ impl LiveAudioApp {
             }
         });
 
+        let is_playing = state != TransportState::Stopped;
+
         if panic {
             self.test_tone = TestToneChannel::Off;
             if let Some(eng) = &mut self.engine {
                 eng.send(AudioCommand::PanicStop);
             }
+        } else if toggle_hold && self.debounce_ok() {
+            let action = self.queue.toggle_hold_or_resume(is_playing);
+            self.execute_queue_action(action);
         } else if play_stop {
             self.trigger_play_or_stop(state);
         } else if next && self.debounce_ok() {
-            let action = self.queue.step_next(state != TransportState::Stopped);
+            let action = self.queue.step_next(is_playing);
             self.execute_queue_action(action);
         } else if prev && self.debounce_ok() {
-            let action = self.queue.step_prev(state != TransportState::Stopped);
+            let action = self.queue.step_prev(is_playing);
             self.execute_queue_action(action);
         } else if toggle_mute_l {
             self.mute_l = !self.mute_l;
@@ -499,178 +562,121 @@ impl LiveAudioApp {
             }
         }
     }
-}
 
-impl Drop for LiveAudioApp {
-    fn drop(&mut self) {
-        set_show_awake_guard(false);
-    }
-}
+    /// Left Half (50%): Execution, Soundcheck, Seek Scrubber, Transport + ESPERAR, and Mixer L/R.
+    fn render_left_execution_column(
+        &mut self,
+        ui: &mut egui::Ui,
+        snap: Option<crate::audio::TelemetrySnapshot>,
+        transport_state: TransportState,
+        is_playing: bool,
+    ) {
+        // 1. Header + Stage Lock + Telemetry
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(RichText::new("LIVEAUDIO").strong().color(Color32::WHITE));
 
-fn format_mm_ss(seconds: f64) -> String {
-    let total = seconds.max(0.0).floor() as u64;
-    let mins = total / 60;
-    let secs = total % 60;
-    format!("{mins:02}:{secs:02}")
-}
-
-fn draw_vu_meter(ui: &mut egui::Ui, label: &str, peak: f32, clipped: bool, accent: Color32) {
-    let db = linear_to_dbfs(peak);
-    let norm = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(label).strong().size(14.0));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let clip_color = if clipped {
-                Color32::from_rgb(235, 55, 55)
-            } else {
-                Color32::from_gray(75)
-            };
-            ui.label(RichText::new("CLIP").strong().color(clip_color));
-            ui.label(RichText::new(format!("{db:5.1} dB")).monospace());
-        });
-    });
-
-    let (rect, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), egui::Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 4.0, Color32::from_rgb(28, 30, 36));
-
-    let fill_w = rect.width() * norm;
-    let fill_rect = egui::Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
-    let bar_color = if db >= -1.0 {
-        Color32::from_rgb(235, 64, 52)
-    } else if db >= -6.0 {
-        Color32::from_rgb(240, 185, 45)
-    } else {
-        accent
-    };
-    painter.rect_filled(fill_rect, 4.0, bar_color);
-    painter.rect_stroke(
-        rect,
-        4.0,
-        Stroke::new(1.0_f32, Color32::from_gray(65)),
-        egui::StrokeKind::Inside,
-    );
-}
-
-impl eframe::App for LiveAudioApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_ipc(ctx);
-        self.poll_decoder();
-
-        // Keep 60 FPS meter & clock refresh while audio engine is alive.
-        ctx.request_repaint_after(Duration::from_millis(16));
-
-        let snap = self.engine.as_ref().map(|e| e.telemetry());
-        if let Some(eng) = &mut self.engine {
-            eng.drain_recycled();
-            if let Some(err) = eng.last_stream_error() {
-                self.last_error = Some(err);
+            let lock_btn = vector_text_button(
+                ui,
+                if self.stage_locked {
+                    IconKind::Lock
+                } else {
+                    IconKind::Unlock
+                },
+                if self.stage_locked { "Palco Travado" } else { "Travar Palco" },
+                Vec2::new(118.0, 30.0),
+                if self.stage_locked {
+                    Color32::from_rgb(175, 115, 28)
+                } else {
+                    Color32::from_rgb(46, 50, 60)
+                },
+                Color32::WHITE,
+                true,
+            );
+            if lock_btn.clicked() {
+                self.stage_locked = !self.stage_locked;
             }
-        }
 
-        // Detect natural end-of-track event for StopAtEnd vs Segue (RF-08 / RN-05).
-        if let Some(s) = snap {
-            if s.track_finished_seq != self.last_finished_seq {
-                self.last_finished_seq = s.track_finished_seq;
-                let action = self.queue.on_track_finished();
-                self.execute_queue_action(action);
-            }
-        }
-
-        let transport_state = snap
-            .map(|s| s.transport_state)
-            .unwrap_or(TransportState::Stopped);
-        let is_playing = transport_state != TransportState::Stopped;
-        self.handle_shortcuts(ctx, transport_state);
-
-        // Handle drag & drop of 1 or more files directly onto the window (RF-01 + RN-02).
-        let dropped_paths: Vec<PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .filter_map(|f| f.path.clone())
-                .collect()
-        });
-        if !dropped_paths.is_empty() {
-            self.handle_incoming_files(dropped_paths);
-        }
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-
-            // 1. Header + Real-Time Telemetry Bar (RF-17)
-            ui.horizontal(|ui| {
-                ui.heading(RichText::new("LIVEAUDIO").strong().color(Color32::WHITE));
-                if ui
-                    .button(if self.show_soundcheck_panel {
-                        "Ocultar Soundcheck"
+            if ui
+                .add(
+                    egui::Button::new(if self.show_soundcheck_panel {
+                        "Ocultar Saída"
                     } else {
-                        "Mostrar Soundcheck / Saída"
+                        "Saída / Soundcheck"
                     })
-                    .clicked()
-                {
-                    self.show_soundcheck_panel = !self.show_soundcheck_panel;
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Some(s) = snap {
-                        if ui.button("Reset Clip/XRUN").clicked() {
-                            if let Some(eng) = &self.engine {
-                                eng.reset_telemetry();
-                            }
-                        }
-                        let xrun_color = if s.underrun_count == 0 {
-                            Color32::from_rgb(70, 210, 120)
-                        } else {
-                            Color32::from_rgb(245, 70, 70)
-                        };
-                        ui.label(
-                            RichText::new(format!("XRUN: {}", s.underrun_count))
-                                .strong()
-                                .color(xrun_color),
-                        );
-                        ui.label(
-                            RichText::new(format!(
-                                "RT CPU: {:.1}% (pico {:.1}%)",
-                                s.callback_load_pct, s.max_callback_load_pct
-                            ))
-                            .monospace(),
-                        );
-                    }
-                });
-            });
+                    .min_size(Vec2::new(105.0, 30.0)),
+                )
+                .clicked()
+            {
+                self.show_soundcheck_panel = !self.show_soundcheck_panel;
+                self.persist_config();
+            }
+        });
 
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(&self.engine_status_msg)
-                    .size(12.0)
+                    .size(11.5)
                     .color(Color32::from_gray(170)),
             );
-
-            if let Some(err) = &self.last_error {
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(90, 32, 32))
-                    .corner_radius(6.0)
-                    .inner_margin(8.0)
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(err).color(Color32::from_rgb(255, 215, 215)));
-                    });
+            if let Some(s) = snap {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Reset").clicked() {
+                        if let Some(eng) = &self.engine {
+                            eng.reset_telemetry();
+                        }
+                    }
+                    let xrun_color = if s.underrun_count == 0 {
+                        Color32::from_rgb(70, 210, 120)
+                    } else {
+                        Color32::from_rgb(245, 70, 70)
+                    };
+                    ui.label(
+                        RichText::new(format!("XRUN: {}", s.underrun_count))
+                            .strong()
+                            .size(12.0)
+                            .color(xrun_color),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "CPU: {:.1}% (pico {:.1}%)",
+                            s.callback_load_pct, s.max_callback_load_pct
+                        ))
+                        .monospace()
+                        .size(12.0),
+                    );
+                });
             }
+        });
 
-            // 2. Collapsible Output Device & Soundcheck Panel (RF-13, RF-14)
-            if self.show_soundcheck_panel {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        let current_name = self
-                            .devices
-                            .iter()
-                            .find(|d| Some(&d.id) == self.selected_device_id.as_ref())
-                            .map(|d| d.name.as_str())
-                            .unwrap_or("Dispositivo Padrão");
+        if let Some(err) = &self.last_error {
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(90, 32, 32))
+                .corner_radius(6.0)
+                .inner_margin(6.0)
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(err)
+                            .size(12.5)
+                            .color(Color32::from_rgb(255, 215, 215)),
+                    );
+                });
+        }
 
+        // 2. Collapsible Output Device & Soundcheck Panel (RF-13, RF-14)
+        if self.show_soundcheck_panel {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let current_name = self
+                        .devices
+                        .iter()
+                        .find(|d| Some(&d.id) == self.selected_device_id.as_ref())
+                        .map(|d| d.name.clone())
+                        .unwrap_or_else(|| "Dispositivo Padrão".to_string());
+
+                    ui.add_enabled_ui(!self.stage_locked, |ui| {
                         egui::ComboBox::from_id_salt("output_device_combo")
-                            .width(260.0)
-                            .selected_text(current_name)
+                            .width(230.0)
+                            .selected_text(&current_name)
                             .show_ui(ui, |ui| {
                                 for dev in &self.devices {
                                     let label = if dev.is_default {
@@ -689,609 +695,894 @@ impl eframe::App for LiveAudioApp {
                         ui.selectable_value(
                             &mut self.selected_mode,
                             WasapiMode::Exclusive,
-                            "WASAPI Exclusive",
+                            "Exclusive",
                         );
                         ui.selectable_value(
                             &mut self.selected_mode,
                             WasapiMode::Shared,
-                            "WASAPI Shared",
+                            "Shared",
                         );
 
                         if ui
-                            .add(egui::Button::new("Aplicar").min_size(Vec2::new(80.0, 30.0)))
+                            .add(egui::Button::new("Aplicar").min_size(Vec2::new(68.0, 28.0)))
                             .clicked()
                         {
                             self.devices = list_output_devices().unwrap_or_default();
                             self.restart_engine();
-                        }
-
-                        ui.separator();
-
-                        let is_stopped = !is_playing;
-                        let l_active = self.test_tone == TestToneChannel::LeftClick;
-                        let r_active = self.test_tone == TestToneChannel::RightVs;
-
-                        let btn_l = egui::Button::new(
-                            RichText::new(if l_active {
-                                "PARAR L (CLICK)"
-                            } else {
-                                "TESTAR L (CLICK)"
-                            })
-                            .strong(),
-                        )
-                        .min_size(Vec2::new(150.0, 36.0))
-                        .fill(if l_active {
-                            Color32::from_rgb(35, 130, 210)
-                        } else {
-                            Color32::from_rgb(42, 48, 58)
-                        });
-                        if ui.add_enabled(is_stopped, btn_l).clicked() {
-                            self.test_tone = if l_active {
-                                TestToneChannel::Off
-                            } else {
-                                TestToneChannel::LeftClick
-                            };
-                            if let Some(eng) = &mut self.engine {
-                                eng.send(AudioCommand::SetTestTone(self.test_tone));
-                            }
-                        }
-
-                        let btn_r = egui::Button::new(
-                            RichText::new(if r_active {
-                                "PARAR R (VS)"
-                            } else {
-                                "TESTAR R (VS)"
-                            })
-                            .strong(),
-                        )
-                        .min_size(Vec2::new(140.0, 36.0))
-                        .fill(if r_active {
-                            Color32::from_rgb(40, 165, 95)
-                        } else {
-                            Color32::from_rgb(42, 48, 58)
-                        });
-                        if ui.add_enabled(is_stopped, btn_r).clicked() {
-                            self.test_tone = if r_active {
-                                TestToneChannel::Off
-                            } else {
-                                TestToneChannel::RightVs
-                            };
-                            if let Some(eng) = &mut self.engine {
-                                eng.send(AudioCommand::SetTestTone(self.test_tone));
-                            }
+                            self.persist_config();
                         }
                     });
                 });
-            }
 
-            // 3. NOW PLAYING + UP NEXT Banner + Transport (RF-07, RF-09, RF-16)
-            if let Some(s) = snap {
-                let sr = s.sample_rate.max(1) as f64;
-                let elapsed = s.position_frames as f64 / sr;
-                let total = s.total_frames as f64 / sr;
-                let remaining = (total - elapsed).max(0.0);
-                let progress = if s.total_frames > 0 {
-                    (s.position_frames as f32 / s.total_frames as f32).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
+                ui.add_space(4.0);
+                let is_stopped = !is_playing;
+                ui.horizontal(|ui| {
+                    let l_active = self.test_tone == TestToneChannel::LeftClick;
+                    let r_active = self.test_tone == TestToneChannel::RightVs;
+                    let half_w = ((ui.available_width() - 8.0) * 0.5).max(120.0);
 
-                let cur_title = self
-                    .queue
-                    .current_entry()
-                    .map(|e| e.title.clone())
-                    .unwrap_or_else(|| "Nenhuma música na lista".to_string());
-                let next_title = self
-                    .queue
-                    .next_entry()
-                    .map(|e| e.title.clone())
-                    .unwrap_or_else(|| "Fim do setlist".to_string());
+                    let btn_l = egui::Button::new(
+                        RichText::new(if l_active {
+                            "PARAR L (CLICK)"
+                        } else {
+                            "TESTAR L (CLICK)"
+                        })
+                        .strong(),
+                    )
+                    .min_size(Vec2::new(half_w, 36.0))
+                    .fill(if l_active {
+                        Color32::from_rgb(35, 130, 210)
+                    } else {
+                        Color32::from_rgb(42, 48, 58)
+                    });
+                    if ui.add_enabled(is_stopped, btn_l).clicked() {
+                        self.test_tone = if l_active {
+                            TestToneChannel::Off
+                        } else {
+                            TestToneChannel::LeftClick
+                        };
+                        if let Some(eng) = &mut self.engine {
+                            eng.send(AudioCommand::SetTestTone(self.test_tone));
+                        }
+                    }
 
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let status_badge = match transport_state {
+                    let btn_r = egui::Button::new(
+                        RichText::new(if r_active {
+                            "PARAR R (VS)"
+                        } else {
+                            "TESTAR R (VS)"
+                        })
+                        .strong(),
+                    )
+                    .min_size(Vec2::new(half_w, 36.0))
+                    .fill(if r_active {
+                        Color32::from_rgb(40, 165, 95)
+                    } else {
+                        Color32::from_rgb(42, 48, 58)
+                    });
+                    if ui.add_enabled(is_stopped, btn_r).clicked() {
+                        self.test_tone = if r_active {
+                            TestToneChannel::Off
+                        } else {
+                            TestToneChannel::RightVs
+                        };
+                        if let Some(eng) = &mut self.engine {
+                            eng.send(AudioCommand::SetTestTone(self.test_tone));
+                        }
+                    }
+                });
+            });
+        }
+
+        // 3. NOW PLAYING + UP NEXT + Interactive Seek Scrubber + Transport & ESPERAR
+        if let Some(s) = snap {
+            let sr = s.sample_rate.max(1) as f64;
+            let total = s.total_frames as f64 / sr;
+            let progress = if s.total_frames > 0 {
+                (s.position_frames as f32 / s.total_frames as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+
+            // Show live preview timestamp while dragging the cursor!
+            let effective_progress = self.scrub_preview.unwrap_or(progress);
+            let elapsed = total * effective_progress as f64;
+            let remaining = (total - elapsed).max(0.0);
+
+            let cur_title = self
+                .queue
+                .current_entry()
+                .map(|e| e.title.clone())
+                .unwrap_or_else(|| "Nenhuma música na lista".to_string());
+            let next_title = self
+                .queue
+                .next_entry()
+                .map(|e| e.title.clone())
+                .unwrap_or_else(|| "Fim do setlist".to_string());
+
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let status_badge = if self.queue.waiting_for_resume && !is_playing {
+                        ("⏸ AGUARDANDO FALA", Color32::from_rgb(245, 190, 55))
+                    } else {
+                        match transport_state {
                             TransportState::Playing => ("▶ TOCANDO", Color32::from_rgb(65, 220, 125)),
                             TransportState::FadingOut => ("↘ FADE OUT", Color32::from_rgb(245, 165, 50)),
                             TransportState::Stopped => ("■ PARADO", Color32::from_gray(165)),
+                        }
+                    };
+                    ui.label(
+                        RichText::new(status_badge.0)
+                            .strong()
+                            .size(14.0)
+                            .color(status_badge.1),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let rem_color = if total > 0.0
+                            && remaining <= 15.0
+                            && transport_state == TransportState::Playing
+                        {
+                            Color32::from_rgb(245, 185, 50)
+                        } else {
+                            Color32::WHITE
                         };
                         ui.label(
-                            RichText::new(status_badge.0)
+                            RichText::new(format!("-{}", format_mm_ss(remaining)))
+                                .monospace()
                                 .strong()
-                                .size(15.0)
-                                .color(status_badge.1),
+                                .size(24.0)
+                                .color(rem_color),
                         );
                         ui.label(
-                            RichText::new(&cur_title)
-                                .strong()
-                                .size(22.0)
-                                .color(Color32::WHITE),
+                            RichText::new(format!("{} /", format_mm_ss(elapsed)))
+                                .monospace()
+                                .size(16.0)
+                                .color(Color32::from_gray(180)),
                         );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let rem_color = if total > 0.0
-                                && remaining <= 15.0
-                                && transport_state == TransportState::Playing
-                            {
-                                Color32::from_rgb(245, 185, 50)
-                            } else {
-                                Color32::WHITE
-                            };
-                            ui.label(
-                                RichText::new(format!("-{}", format_mm_ss(remaining)))
-                                    .monospace()
-                                    .strong()
-                                    .size(24.0)
-                                    .color(rem_color),
-                            );
-                            ui.label(
-                                RichText::new(format!("{} /", format_mm_ss(elapsed)))
-                                    .monospace()
-                                    .size(16.0)
-                                    .color(Color32::from_gray(180)),
-                            );
-                        });
                     });
-
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("⏭ PRÓXIMA: {next_title}"))
-                                .strong()
-                                .color(Color32::from_rgb(120, 195, 255)),
-                        );
-                        if !self.decoding_entry_ids.is_empty() {
-                            ui.label(
-                                RichText::new("  ⏳ Decodificando em background...")
-                                    .italics()
-                                    .color(Color32::from_rgb(245, 200, 90)),
-                            );
-                        }
-                    });
-
-                    ui.add(egui::ProgressBar::new(progress).desired_height(16.0));
-                    ui.add_space(4.0);
-
-                    // Large Touchscreen Transport Row (>= 54 px height — RF-16)
-                    ui.horizontal_wrapped(|ui| {
-                        let prev_btn = egui::Button::new(RichText::new("⏮ ANT").strong().size(16.0))
-                            .min_size(Vec2::new(95.0, 54.0));
-                        let can_prev = self.queue.current_index.map(|i| i > 0).unwrap_or(false);
-                        if ui.add_enabled(can_prev, prev_btn).clicked() && self.debounce_ok() {
-                            let action = self.queue.step_prev(is_playing);
-                            self.execute_queue_action(action);
-                        }
-
-                        let can_play = self.queue.current_index.is_some() && !is_playing;
-                        let play_btn = egui::Button::new(
-                            RichText::new("▶ PLAY [Espaço]")
-                                .strong()
-                                .size(18.0)
-                                .color(Color32::WHITE),
-                        )
-                        .min_size(Vec2::new(185.0, 54.0))
-                        .fill(Color32::from_rgb(32, 148, 78));
-                        if ui.add_enabled(can_play, play_btn).clicked() {
-                            self.trigger_play_or_stop(transport_state);
-                        }
-
-                        let stop_btn = egui::Button::new(RichText::new("■ STOP").strong().size(18.0))
-                            .min_size(Vec2::new(125.0, 54.0))
-                            .fill(Color32::from_rgb(70, 76, 90));
-                        if ui.add_enabled(is_playing, stop_btn).clicked() && self.debounce_ok() {
-                            if let Some(eng) = &mut self.engine {
-                                eng.send(AudioCommand::Stop);
-                            }
-                        }
-
-                        let next_btn = egui::Button::new(RichText::new("⏭ PRÓX").strong().size(16.0))
-                            .min_size(Vec2::new(100.0, 54.0));
-                        let can_next = self.queue.next_index().is_some();
-                        if ui.add_enabled(can_next, next_btn).clicked() && self.debounce_ok() {
-                            let action = self.queue.step_next(is_playing);
-                            self.execute_queue_action(action);
-                        }
-
-                        let panic_btn = egui::Button::new(
-                            RichText::new("⚠ PANIC STOP [Esc]")
-                                .strong()
-                                .size(18.0)
-                                .color(Color32::WHITE),
-                        )
-                        .min_size(Vec2::new(210.0, 54.0))
-                        .fill(Color32::from_rgb(195, 35, 35));
-                        if ui.add(panic_btn).clicked() {
-                            self.test_tone = TestToneChannel::Off;
-                            if let Some(eng) = &mut self.engine {
-                                eng.send(AudioCommand::PanicStop);
-                            }
-                        }
-                    });
-                });
-
-                // 4. Independent L (Click) & R (VS) Mixer + VU Meters (RF-11, RF-12)
-                ui.columns(2, |cols| {
-                    egui::Frame::group(cols[0].style()).show(&mut cols[0], |ui| {
-                        draw_vu_meter(
-                            ui,
-                            "CANAL L — CLICK / GUIA (IEM)",
-                            s.peak_l,
-                            s.clip_l,
-                            Color32::from_rgb(55, 165, 245),
-                        );
-                        ui.horizontal(|ui| {
-                            let mute_btn = egui::Button::new(
-                                RichText::new(if self.mute_l { "MUTADO [M]" } else { "MUTE L [M]" }).strong(),
-                            )
-                            .min_size(Vec2::new(115.0, 42.0))
-                            .fill(if self.mute_l {
-                                Color32::from_rgb(200, 55, 55)
-                            } else {
-                                Color32::from_rgb(48, 54, 66)
-                            });
-                            if ui.add(mute_btn).clicked() {
-                                self.mute_l = !self.mute_l;
-                                if let Some(eng) = &mut self.engine {
-                                    eng.send(AudioCommand::SetMuteL(self.mute_l));
-                                }
-                            }
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut self.gain_l_db, -36.0..=6.0)
-                                        .suffix(" dB")
-                                        .text("Vol L"),
-                                )
-                                .changed()
-                            {
-                                if let Some(eng) = &mut self.engine {
-                                    eng.send(AudioCommand::SetGainL(db_to_linear(self.gain_l_db)));
-                                }
-                            }
-                        });
-                    });
-
-                    egui::Frame::group(cols[1].style()).show(&mut cols[1], |ui| {
-                        draw_vu_meter(
-                            ui,
-                            "CANAL R — VS MONO (PA / Limiter -1dB)",
-                            s.peak_r,
-                            s.clip_r,
-                            Color32::from_rgb(55, 200, 115),
-                        );
-                        ui.horizontal(|ui| {
-                            let mute_btn = egui::Button::new(
-                                RichText::new(if self.mute_r {
-                                    "MUTADO [Shift+M]"
-                                } else {
-                                    "MUTE R [Shift+M]"
-                                })
-                                .strong(),
-                            )
-                            .min_size(Vec2::new(140.0, 42.0))
-                            .fill(if self.mute_r {
-                                Color32::from_rgb(200, 55, 55)
-                            } else {
-                                Color32::from_rgb(48, 54, 66)
-                            });
-                            if ui.add(mute_btn).clicked() {
-                                self.mute_r = !self.mute_r;
-                                if let Some(eng) = &mut self.engine {
-                                    eng.send(AudioCommand::SetMuteR(self.mute_r));
-                                }
-                            }
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut self.gain_r_db, -36.0..=6.0)
-                                        .suffix(" dB")
-                                        .text("Vol R"),
-                                )
-                                .changed()
-                            {
-                                if let Some(eng) = &mut self.engine {
-                                    eng.send(AudioCommand::SetGainR(db_to_linear(self.gain_r_db)));
-                                }
-                            }
-                        });
-                    });
-                });
-            }
-
-            // 5. Execution List / Setlist Panel (RF-01..RF-06, RF-08, RN-02)
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "Lista de Execução / Setlist ({} música(s))",
-                            self.queue.entries.len()
-                        ))
-                        .strong()
-                        .size(16.0),
-                    );
-
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("+ Adicionar Músicas").strong())
-                                .min_size(Vec2::new(160.0, 38.0))
-                                .fill(Color32::from_rgb(40, 105, 175)),
-                        )
-                        .clicked()
-                    {
-                        if let Some(files) = rfd::FileDialog::new()
-                            .add_filter("Áudio VS", &["wav", "flac", "mp3", "wma", "m4a", "ogg"])
-                            .pick_files()
-                        {
-                            self.handle_incoming_files(files);
-                        }
-                    }
-
-                    if ui
-                        .add(egui::Button::new("Abrir Setlist").min_size(Vec2::new(105.0, 38.0)))
-                        .clicked()
-                    {
-                        if is_playing {
-                            self.last_error = Some(
-                                "Pare a música atual antes de abrir outro arquivo de setlist."
-                                    .to_string(),
-                            );
-                        } else if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Setlist LiveAudio", &["json"])
-                            .pick_file()
-                        {
-                            match self.queue.load_from_file(&path) {
-                                Ok(action) => {
-                                    self.last_error = None;
-                                    self.execute_queue_action(action);
-                                }
-                                Err(e) => self.last_error = Some(e),
-                            }
-                        }
-                    }
-
-                    if ui
-                        .add(egui::Button::new("Salvar Setlist").min_size(Vec2::new(105.0, 38.0)))
-                        .clicked()
-                    {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .set_file_name("setlist_show.json")
-                            .add_filter("Setlist LiveAudio", &["json"])
-                            .save_file()
-                        {
-                            if let Err(e) = self.queue.save_to_file(&path) {
-                                self.last_error = Some(e);
-                            } else {
-                                self.last_error = None;
-                            }
-                        }
-                    }
-
-                    ui.separator();
-                    ui.label("Ao fim da faixa:");
-                    ui.selectable_value(
-                        &mut self.queue.default_end_behavior,
-                        EndBehavior::StopAtEnd,
-                        EndBehavior::StopAtEnd.label(),
-                    );
-                    ui.selectable_value(
-                        &mut self.queue.default_end_behavior,
-                        EndBehavior::Segue,
-                        EndBehavior::Segue.label(),
-                    );
                 });
 
                 ui.label(
-                    RichText::new(
-                        "Regra de palco: se parado, clicar/abrir música já toca; se tocando, entra na fila como PRÓXIMA sem interromper.",
-                    )
-                    .size(12.0)
-                    .color(Color32::from_gray(155)),
+                    RichText::new(&cur_title)
+                        .strong()
+                        .size(22.0)
+                        .color(Color32::WHITE),
                 );
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("⏭ PRÓXIMA: {next_title}"))
+                            .strong()
+                            .size(14.0)
+                            .color(Color32::from_rgb(120, 195, 255)),
+                    );
+                    if self.queue.hold_auto_advance {
+                        let hold_txt = if self.queue.waiting_for_resume {
+                            "  [EM ESPERA — clique em RETOMAR ▶ para disparar]"
+                        } else {
+                            "  [ESPERA ARMADA — vai pausar ao fim desta faixa]"
+                        };
+                        ui.label(
+                            RichText::new(hold_txt)
+                                .strong()
+                                .size(12.5)
+                                .color(Color32::from_rgb(250, 195, 65)),
+                        );
+                    }
+                    if !self.decoding_entry_ids.is_empty() {
+                        ui.label(
+                            RichText::new("  ⏳ Decodificando...")
+                                .italics()
+                                .size(12.5)
+                                .color(Color32::from_rgb(245, 200, 90)),
+                        );
+                    }
+                });
 
                 ui.add_space(4.0);
 
-                let mut clicked_row: Option<usize> = None;
-                let mut move_up_idx: Option<usize> = None;
-                let mut move_down_idx: Option<usize> = None;
-                let mut remove_idx: Option<usize> = None;
-                let mut updated_active_trim_db: Option<f32> = None;
-
-                let current_idx = self.queue.current_index;
-                let next_idx = self.queue.next_index();
-                let total_rows = self.queue.entries.len();
-
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if self.queue.entries.is_empty() {
-                            ui.add_space(24.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    RichText::new(
-                                        "Nenhuma música na lista. Clique em '+ Adicionar Músicas', arraste arquivos aqui ou abra pelo Explorer.",
-                                    )
-                                    .size(15.0)
-                                    .color(Color32::from_gray(150)),
-                                );
-                            });
-                            return;
-                        }
-
-                        for (idx, entry) in self.queue.entries.iter_mut().enumerate() {
-                            let is_cur = current_idx == Some(idx);
-                            let is_next = next_idx == Some(idx);
-                            let is_loading = self.decoding_entry_ids.contains(&entry.id);
-                            let is_cached = self.decoded_cache.contains_key(&entry.path);
-
-                            let row_fill = if is_cur && is_playing {
-                                Color32::from_rgb(26, 70, 44)
-                            } else if is_cur {
-                                Color32::from_rgb(38, 52, 72)
-                            } else if is_next {
-                                Color32::from_rgb(34, 44, 58)
-                            } else {
-                                Color32::from_rgb(28, 30, 36)
-                            };
-
-                            egui::Frame::NONE
-                                .fill(row_fill)
-                                .corner_radius(6.0)
-                                .inner_margin(egui::Margin::symmetric(10, 8))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        let badge = if entry.missing_on_disk {
-                                            ("⚠ AUSENTE", Color32::from_rgb(245, 85, 85))
-                                        } else if is_loading {
-                                            ("⏳ LENDO", Color32::from_rgb(245, 200, 80))
-                                        } else if is_cur && is_playing {
-                                            ("▶ TOCANDO", Color32::from_rgb(75, 230, 135))
-                                        } else if is_cur {
-                                            ("● ARMADA", Color32::from_rgb(130, 200, 255))
-                                        } else if is_next {
-                                            ("⏭ PRÓXIMA", Color32::from_rgb(245, 195, 70))
-                                        } else {
-                                            ("  FILA", Color32::from_gray(145))
-                                        };
-
-                                        let action_label = format!(
-                                            "{:02}. {}  [{}]",
-                                            idx + 1,
-                                            entry.title,
-                                            badge.0
-                                        );
-
-                                        let title_btn = egui::Button::new(
-                                            RichText::new(action_label)
-                                                .strong()
-                                                .size(16.0)
-                                                .color(if is_cur {
-                                                    Color32::WHITE
-                                                } else {
-                                                    badge.1
-                                                }),
-                                        )
-                                        .frame(false)
-                                        .min_size(Vec2::new(260.0, 38.0));
-
-                                        if ui
-                                            .add(title_btn)
-                                            .on_hover_text(if is_playing {
-                                                "Clique para colocar como PRÓXIMA na fila (sem interromper)"
-                                            } else {
-                                                "Clique para tocar imediatamente"
-                                            })
-                                            .clicked()
-                                        {
-                                            clicked_row = Some(idx);
-                                        }
-
-                                        if let Some(meta) = &entry.metadata {
-                                            let dur = format_mm_ss(meta.duration_sec);
-                                            let tag = if meta.is_mono_warning {
-                                                format!("{dur} | MONO⚠")
-                                            } else if meta.is_lossy {
-                                                format!("{dur} | {} (Lossy)", meta.codec)
-                                            } else {
-                                                format!("{dur} | {} {}k", meta.codec, meta.original_sample_rate / 1000)
-                                            };
-                                            let tag_color = if meta.is_mono_warning {
-                                                Color32::from_rgb(245, 100, 90)
-                                            } else if meta.is_lossy {
-                                                Color32::from_rgb(235, 195, 85)
-                                            } else {
-                                                Color32::from_rgb(130, 215, 155)
-                                            };
-                                            ui.label(RichText::new(tag).size(12.0).color(tag_color));
-                                        } else if is_cached {
-                                            ui.label(
-                                                RichText::new("RAM OK")
-                                                    .size(11.0)
-                                                    .color(Color32::from_rgb(120, 210, 140)),
-                                            );
-                                        }
-
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                let can_remove = !(is_playing && is_cur);
-                                                if ui
-                                                    .add_enabled(
-                                                        can_remove,
-                                                        egui::Button::new("✕")
-                                                            .min_size(Vec2::new(36.0, 36.0)),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    remove_idx = Some(idx);
-                                                }
-                                                if ui
-                                                    .add_enabled(
-                                                        idx + 1 < total_rows,
-                                                        egui::Button::new("▼")
-                                                            .min_size(Vec2::new(36.0, 36.0)),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    move_down_idx = Some(idx);
-                                                }
-                                                if ui
-                                                    .add_enabled(
-                                                        idx > 0,
-                                                        egui::Button::new("▲")
-                                                            .min_size(Vec2::new(36.0, 36.0)),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    move_up_idx = Some(idx);
-                                                }
-
-                                                // Per-song VS (R) trim dB (RF-05)
-                                                if ui
-                                                    .add(
-                                                        egui::DragValue::new(&mut entry.trim_r_db)
-                                                            .range(-12.0..=6.0)
-                                                            .speed(0.1)
-                                                            .prefix("VS ")
-                                                            .suffix(" dB"),
-                                                    )
-                                                    .changed()
-                                                    && is_cur
-                                                {
-                                                    updated_active_trim_db = Some(entry.trim_r_db);
-                                                }
-                                            },
-                                        );
-                                    });
-                                });
-                        }
-                    });
-
-                if let Some(trim_db) = updated_active_trim_db {
+                // M3 #1: Clickable & draggable seek scrubber!
+                let can_seek = s.total_frames > 0;
+                if let Some(norm) =
+                    draw_seek_scrubber(ui, progress, can_seek, &mut self.scrub_preview)
+                {
+                    let target_frame = ((norm as f64) * (s.total_frames as f64)).round() as u64;
                     if let Some(eng) = &mut self.engine {
-                        eng.send(AudioCommand::SetTrackTrimR(db_to_linear(trim_db)));
+                        eng.send(AudioCommand::Seek(target_frame));
                     }
                 }
-                if let Some(idx) = clicked_row {
-                    if self.debounce_ok() {
-                        let action = self.queue.select_or_queue_existing(idx, is_playing);
+
+                ui.add_space(6.0);
+
+                // Row 1 of large touchscreen transport: ANT | PLAY | STOP | PRÓX
+                ui.columns(4, |cols| {
+                    let can_prev = self.queue.current_index.map(|i| i > 0).unwrap_or(false);
+                    let w0 = cols[0].available_width();
+                    if cols[0]
+                        .add_enabled(
+                            can_prev,
+                            egui::Button::new(RichText::new("⏮ ANT").strong().size(15.0))
+                                .min_size(Vec2::new(w0, 52.0)),
+                        )
+                        .clicked()
+                        && self.debounce_ok()
+                    {
+                        let action = self.queue.step_prev(is_playing);
                         self.execute_queue_action(action);
                     }
-                }
-                if let Some(idx) = move_up_idx {
-                    self.queue.move_up(idx);
-                    if let Some(next_i) = self.queue.next_index() {
-                        self.execute_queue_action(QueueAction::PreloadNext(next_i));
+
+                    let can_play = self.queue.current_index.is_some() && !is_playing;
+                    let w1 = cols[1].available_width();
+                    if cols[1]
+                        .add_enabled(
+                            can_play,
+                            egui::Button::new(
+                                RichText::new("▶ PLAY")
+                                    .strong()
+                                    .size(17.0)
+                                    .color(Color32::WHITE),
+                            )
+                            .min_size(Vec2::new(w1, 52.0))
+                            .fill(Color32::from_rgb(32, 148, 78)),
+                        )
+                        .clicked()
+                    {
+                        self.trigger_play_or_stop(transport_state);
+                    }
+
+                    let w2 = cols[2].available_width();
+                    if cols[2]
+                        .add_enabled(
+                            is_playing,
+                            egui::Button::new(RichText::new("■ STOP").strong().size(17.0))
+                                .min_size(Vec2::new(w2, 52.0))
+                                .fill(Color32::from_rgb(70, 76, 90)),
+                        )
+                        .clicked()
+                        && self.debounce_ok()
+                    {
+                        if let Some(eng) = &mut self.engine {
+                            eng.send(AudioCommand::Stop);
+                        }
+                    }
+
+                    let can_next = self.queue.next_index().is_some();
+                    let w3 = cols[3].available_width();
+                    if cols[3]
+                        .add_enabled(
+                            can_next,
+                            egui::Button::new(RichText::new("⏭ PRÓX").strong().size(15.0))
+                                .min_size(Vec2::new(w3, 52.0)),
+                        )
+                        .clicked()
+                        && self.debounce_ok()
+                    {
+                        let action = self.queue.step_next(is_playing);
+                        self.execute_queue_action(action);
+                    }
+                });
+
+                ui.add_space(4.0);
+
+                // Row 2 of transport: PANIC STOP | ESPERAR / ▶ RETOMAR (M3 #2!)
+                ui.columns(2, |cols| {
+                    let w0 = cols[0].available_width();
+                    let panic_btn = egui::Button::new(
+                        RichText::new("⚠ PANIC STOP [Esc]")
+                            .strong()
+                            .size(16.0)
+                            .color(Color32::WHITE),
+                    )
+                    .min_size(Vec2::new(w0, 54.0))
+                    .fill(Color32::from_rgb(195, 35, 35));
+                    if cols[0].add(panic_btn).clicked() {
+                        self.test_tone = TestToneChannel::Off;
+                        if let Some(eng) = &mut self.engine {
+                            eng.send(AudioCommand::PanicStop);
+                        }
+                    }
+
+                    // M3 #2: ESPERAR / ▶ RETOMAR (pauses auto-advance for singer talk, then resumes!)
+                    let w1 = cols[1].available_width();
+                    let (hold_icon, hold_label, hold_fill) = if self.queue.waiting_for_resume
+                        && !is_playing
+                    {
+                        (
+                            IconKind::ResumePlay,
+                            "RETOMAR FILA [H]",
+                            Color32::from_rgb(35, 165, 90),
+                        )
+                    } else if self.queue.hold_auto_advance {
+                        (
+                            IconKind::HoldPause,
+                            "ESPERANDO FIM [H]",
+                            Color32::from_rgb(205, 130, 22),
+                        )
+                    } else {
+                        (
+                            IconKind::HoldPause,
+                            "ESPERAR / ▶ [H]",
+                            Color32::from_rgb(56, 66, 84),
+                        )
+                    };
+
+                    if vector_text_button(
+                        &mut cols[1],
+                        hold_icon,
+                        hold_label,
+                        Vec2::new(w1, 54.0),
+                        hold_fill,
+                        Color32::WHITE,
+                        true,
+                    )
+                    .on_hover_text(
+                        "Pausa o disparo automático ao fim da faixa atual (para o cantor falar). Clique novamente para retomar a sequência.",
+                    )
+                    .clicked()
+                        && self.debounce_ok()
+                    {
+                        let action = self.queue.toggle_hold_or_resume(is_playing);
+                        self.execute_queue_action(action);
+                    }
+                });
+            });
+
+            // 4. Independent L (Click) & R (VS) Mixer + VU Meters (RF-11, RF-12)
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                draw_vu_meter(
+                    ui,
+                    "CANAL L — CLICK / GUIA (IEM)",
+                    s.peak_l,
+                    s.clip_l,
+                    Color32::from_rgb(55, 165, 245),
+                );
+                ui.horizontal(|ui| {
+                    let mute_btn = egui::Button::new(
+                        RichText::new(if self.mute_l { "MUTADO [M]" } else { "MUTE L [M]" })
+                            .strong(),
+                    )
+                    .min_size(Vec2::new(125.0, 40.0))
+                    .fill(if self.mute_l {
+                        Color32::from_rgb(200, 55, 55)
+                    } else {
+                        Color32::from_rgb(48, 54, 66)
+                    });
+                    if ui.add(mute_btn).clicked() {
+                        self.mute_l = !self.mute_l;
+                        if let Some(eng) = &mut self.engine {
+                            eng.send(AudioCommand::SetMuteL(self.mute_l));
+                        }
+                    }
+                    let slider = ui.add(
+                        egui::Slider::new(&mut self.gain_l_db, -36.0..=6.0)
+                            .suffix(" dB")
+                            .text("Vol L"),
+                    );
+                    if slider.changed() {
+                        if let Some(eng) = &mut self.engine {
+                            eng.send(AudioCommand::SetGainL(db_to_linear(self.gain_l_db)));
+                        }
+                    }
+                    if slider.drag_stopped() {
+                        self.persist_config();
+                    }
+                });
+
+                ui.separator();
+
+                draw_vu_meter(
+                    ui,
+                    "CANAL R — VS MONO (PA / Limiter -1dB)",
+                    s.peak_r,
+                    s.clip_r,
+                    Color32::from_rgb(55, 200, 115),
+                );
+                ui.horizontal(|ui| {
+                    let mute_btn = egui::Button::new(
+                        RichText::new(if self.mute_r {
+                            "MUTADO [Shift+M]"
+                        } else {
+                            "MUTE R [Shift+M]"
+                        })
+                        .strong(),
+                    )
+                    .min_size(Vec2::new(140.0, 40.0))
+                    .fill(if self.mute_r {
+                        Color32::from_rgb(200, 55, 55)
+                    } else {
+                        Color32::from_rgb(48, 54, 66)
+                    });
+                    if ui.add(mute_btn).clicked() {
+                        self.mute_r = !self.mute_r;
+                        if let Some(eng) = &mut self.engine {
+                            eng.send(AudioCommand::SetMuteR(self.mute_r));
+                        }
+                    }
+                    let slider = ui.add(
+                        egui::Slider::new(&mut self.gain_r_db, -36.0..=6.0)
+                            .suffix(" dB")
+                            .text("Vol R"),
+                    );
+                    if slider.changed() {
+                        if let Some(eng) = &mut self.engine {
+                            eng.send(AudioCommand::SetGainR(db_to_linear(self.gain_r_db)));
+                        }
+                    }
+                    if slider.drag_stopped() {
+                        self.persist_config();
+                    }
+                });
+            });
+        }
+    }
+
+    /// Right Half (50%): Execution List / Setlist Panel with crisp vector icons (M3 #4).
+    fn render_right_setlist_column(&mut self, ui: &mut egui::Ui, is_playing: bool) {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_height(ui.available_height());
+
+            ui.horizontal(|ui| {
+                ui.heading(
+                    RichText::new(format!(
+                        "Lista de Execução ({} música(s))",
+                        self.queue.entries.len()
+                    ))
+                    .strong()
+                    .size(18.0)
+                    .color(Color32::WHITE),
+                );
+            });
+
+            // Toolbar with crisp Painter-drawn vector icons!
+            ui.horizontal_wrapped(|ui| {
+                if vector_text_button(
+                    ui,
+                    IconKind::Plus,
+                    "Adicionar",
+                    Vec2::new(112.0, 38.0),
+                    Color32::from_rgb(38, 108, 180),
+                    Color32::WHITE,
+                    true,
+                )
+                .clicked()
+                {
+                    if let Some(files) = rfd::FileDialog::new()
+                        .add_filter("Áudio VS", &["wav", "flac", "mp3", "wma", "m4a", "ogg"])
+                        .pick_files()
+                    {
+                        self.handle_incoming_files(files);
                     }
                 }
-                if let Some(idx) = move_down_idx {
-                    self.queue.move_down(idx);
-                    if let Some(next_i) = self.queue.next_index() {
-                        self.execute_queue_action(QueueAction::PreloadNext(next_i));
-                    }
-                }
-                if let Some(idx) = remove_idx {
-                    let removed = self.queue.remove(idx, is_playing);
-                    if removed && !is_playing {
-                        if let Some(cur_i) = self.queue.current_index {
-                            self.execute_queue_action(QueueAction::LoadArmed(cur_i));
+
+                if vector_text_button(
+                    ui,
+                    IconKind::FolderOpen,
+                    "Abrir Setlist",
+                    Vec2::new(124.0, 38.0),
+                    Color32::from_rgb(52, 58, 70),
+                    Color32::WHITE,
+                    !self.stage_locked && !is_playing,
+                )
+                .clicked()
+                {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Setlist LiveAudio", &["json"])
+                        .pick_file()
+                    {
+                        match self.queue.load_from_file(&path) {
+                            Ok(action) => {
+                                self.last_setlist_path = Some(path);
+                                self.persist_config();
+                                self.last_error = None;
+                                self.execute_queue_action(action);
+                            }
+                            Err(e) => self.last_error = Some(e),
                         }
                     }
                 }
+
+                if vector_text_button(
+                    ui,
+                    IconKind::Save,
+                    "Salvar",
+                    Vec2::new(94.0, 38.0),
+                    Color32::from_rgb(52, 58, 70),
+                    Color32::WHITE,
+                    !self.queue.entries.is_empty(),
+                )
+                .clicked()
+                {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_file_name("setlist_show.json")
+                        .add_filter("Setlist LiveAudio", &["json"])
+                        .save_file()
+                    {
+                        if let Err(e) = self.queue.save_to_file(&path) {
+                            self.last_error = Some(e);
+                        } else {
+                            self.last_setlist_path = Some(path);
+                            self.persist_config();
+                            self.last_error = None;
+                        }
+                    }
+                }
+            });
+
+            // Global End-Behavior Toggle
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Padrão ao fim:").size(12.5).color(Color32::from_gray(180)));
+                let prev_behavior = self.queue.default_end_behavior;
+                ui.selectable_value(
+                    &mut self.queue.default_end_behavior,
+                    EndBehavior::StopAtEnd,
+                    "Pausar (Stop at End)",
+                );
+                ui.selectable_value(
+                    &mut self.queue.default_end_behavior,
+                    EndBehavior::Segue,
+                    "Auto-Próxima (Segue)",
+                );
+                if self.queue.default_end_behavior != prev_behavior {
+                    self.persist_config();
+                }
+            });
+
+            ui.label(
+                RichText::new(
+                    "Parado: clicar já toca | Tocando: clicar coloca como PRÓXIMA sem interromper.",
+                )
+                .size(11.5)
+                .color(Color32::from_gray(145)),
+            );
+
+            ui.separator();
+
+            let mut clicked_row: Option<usize> = None;
+            let mut cycle_behavior_idx: Option<usize> = None;
+            let mut move_up_idx: Option<usize> = None;
+            let mut move_down_idx: Option<usize> = None;
+            let mut remove_idx: Option<usize> = None;
+            let mut updated_active_trim_db: Option<f32> = None;
+
+            let current_idx = self.queue.current_index;
+            let next_idx = self.queue.next_index();
+            let total_rows = self.queue.entries.len();
+            let default_end = self.queue.default_end_behavior;
+
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if self.queue.entries.is_empty() {
+                        ui.add_space(40.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new("Lista vazia")
+                                    .strong()
+                                    .size(18.0)
+                                    .color(Color32::from_gray(160)),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(
+                                    "Clique em '+ Adicionar', arraste arquivos WAV/FLAC/MP3/WMA aqui\nou dê duplo clique em um arquivo no Explorer.",
+                                )
+                                .size(13.5)
+                                .color(Color32::from_gray(135)),
+                            );
+                        });
+                        return;
+                    }
+
+                    for (idx, entry) in self.queue.entries.iter_mut().enumerate() {
+                        let is_cur = current_idx == Some(idx);
+                        let is_next = next_idx == Some(idx);
+                        let is_loading = self.decoding_entry_ids.contains(&entry.id);
+                        let is_cached = self.decoded_cache.contains_key(&entry.path);
+
+                        let row_fill = if is_cur && is_playing {
+                            Color32::from_rgb(24, 72, 44)
+                        } else if is_cur {
+                            Color32::from_rgb(38, 54, 76)
+                        } else if is_next {
+                            Color32::from_rgb(34, 44, 60)
+                        } else {
+                            Color32::from_rgb(28, 30, 36)
+                        };
+
+                        egui::Frame::NONE
+                            .fill(row_fill)
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                // Top line of song card: Play/Select title button + vector action buttons
+                                ui.horizontal(|ui| {
+                                    let badge = if entry.missing_on_disk {
+                                        ("AUSENTE", Color32::from_rgb(245, 85, 85))
+                                    } else if is_loading {
+                                        ("LENDO...", Color32::from_rgb(245, 200, 80))
+                                    } else if is_cur && is_playing {
+                                        ("TOCANDO", Color32::from_rgb(75, 230, 135))
+                                    } else if is_cur {
+                                        ("ARMADA", Color32::from_rgb(130, 200, 255))
+                                    } else if is_next {
+                                        ("PRÓXIMA", Color32::from_rgb(245, 195, 70))
+                                    } else {
+                                        ("FILA", Color32::from_gray(140))
+                                    };
+
+                                    let title_btn = egui::Button::new(
+                                        RichText::new(format!("{:02}. {}", idx + 1, entry.title))
+                                            .strong()
+                                            .size(15.5)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .frame(false)
+                                    .min_size(Vec2::new(140.0, 34.0));
+
+                                    if ui
+                                        .add(title_btn)
+                                        .on_hover_text(if is_playing {
+                                            "Clique para colocar como PRÓXIMA na fila (sem interromper)"
+                                        } else {
+                                            "Clique para tocar imediatamente"
+                                        })
+                                        .clicked()
+                                    {
+                                        clicked_row = Some(idx);
+                                    }
+
+                                    ui.label(
+                                        RichText::new(format!("[{}]", badge.0))
+                                            .strong()
+                                            .size(11.5)
+                                            .color(badge.1),
+                                    );
+
+                                    // Right-aligned crisp vector icon buttons!
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let can_edit = !self.stage_locked;
+                                            let can_remove = can_edit && !(is_playing && is_cur);
+
+                                            if vector_icon_button(
+                                                ui,
+                                                IconKind::TrashX,
+                                                Vec2::new(32.0, 32.0),
+                                                Color32::from_rgb(115, 42, 42),
+                                                Color32::WHITE,
+                                                can_remove,
+                                                "Remover da lista",
+                                            )
+                                            .clicked()
+                                            {
+                                                remove_idx = Some(idx);
+                                            }
+
+                                            if vector_icon_button(
+                                                ui,
+                                                IconKind::ArrowDown,
+                                                Vec2::new(32.0, 32.0),
+                                                Color32::from_rgb(50, 56, 68),
+                                                Color32::WHITE,
+                                                can_edit && idx + 1 < total_rows,
+                                                "Descer na lista",
+                                            )
+                                            .clicked()
+                                            {
+                                                move_down_idx = Some(idx);
+                                            }
+
+                                            if vector_icon_button(
+                                                ui,
+                                                IconKind::ArrowUp,
+                                                Vec2::new(32.0, 32.0),
+                                                Color32::from_rgb(50, 56, 68),
+                                                Color32::WHITE,
+                                                can_edit && idx > 0,
+                                                "Subir na lista",
+                                            )
+                                            .clicked()
+                                            {
+                                                move_up_idx = Some(idx);
+                                            }
+
+                                            // Per-song Stop vs Segue vector icon toggle!
+                                            let eff = entry.end_behavior.unwrap_or(default_end);
+                                            let is_override = entry.end_behavior.is_some();
+                                            let (beh_icon, beh_fill, beh_tip) = match eff {
+                                                EndBehavior::Segue => (
+                                                    IconKind::SegueLoop,
+                                                    if is_override {
+                                                        Color32::from_rgb(35, 130, 88)
+                                                    } else {
+                                                        Color32::from_rgb(42, 74, 62)
+                                                    },
+                                                    "Fim da faixa: Auto-Próxima (clique para alternar)",
+                                                ),
+                                                EndBehavior::StopAtEnd => (
+                                                    IconKind::StopEnd,
+                                                    if is_override {
+                                                        Color32::from_rgb(135, 92, 34)
+                                                    } else {
+                                                        Color32::from_rgb(50, 56, 68)
+                                                    },
+                                                    "Fim da faixa: Pausar ao Fim (clique para alternar)",
+                                                ),
+                                            };
+                                            if vector_icon_button(
+                                                ui,
+                                                beh_icon,
+                                                Vec2::new(32.0, 32.0),
+                                                beh_fill,
+                                                Color32::WHITE,
+                                                can_edit,
+                                                beh_tip,
+                                            )
+                                            .clicked()
+                                            {
+                                                cycle_behavior_idx = Some(idx);
+                                            }
+                                        },
+                                    );
+                                });
+
+                                // Second compact line: metadata badge + per-song VS (R) trim
+                                ui.horizontal(|ui| {
+                                    if let Some(meta) = &entry.metadata {
+                                        let dur = format_mm_ss(meta.duration_sec);
+                                        let tag = if meta.is_mono_warning {
+                                            format!("{dur} | MONO (só R)")
+                                        } else if meta.is_lossy {
+                                            format!("{dur} | {} (Lossy)", meta.codec)
+                                        } else {
+                                            format!(
+                                                "{dur} | {} {}k",
+                                                meta.codec,
+                                                meta.original_sample_rate / 1000
+                                            )
+                                        };
+                                        let tag_color = if meta.is_mono_warning {
+                                            Color32::from_rgb(245, 100, 90)
+                                        } else if meta.is_lossy {
+                                            Color32::from_rgb(235, 195, 85)
+                                        } else {
+                                            Color32::from_rgb(130, 215, 155)
+                                        };
+                                        ui.label(RichText::new(tag).size(11.5).color(tag_color));
+                                    } else if is_cached {
+                                        ui.label(
+                                            RichText::new("RAM OK")
+                                                .size(11.0)
+                                                .color(Color32::from_rgb(120, 210, 140)),
+                                        );
+                                    }
+
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    !self.stage_locked,
+                                                    egui::DragValue::new(&mut entry.trim_r_db)
+                                                        .range(-12.0..=6.0)
+                                                        .speed(0.1)
+                                                        .prefix("VS ")
+                                                        .suffix(" dB"),
+                                                )
+                                                .changed()
+                                                && is_cur
+                                            {
+                                                updated_active_trim_db = Some(entry.trim_r_db);
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                    }
+                });
+
+            if let Some(trim_db) = updated_active_trim_db {
+                if let Some(eng) = &mut self.engine {
+                    eng.send(AudioCommand::SetTrackTrimR(db_to_linear(trim_db)));
+                }
+            }
+            if let Some(idx) = clicked_row {
+                if self.debounce_ok() {
+                    let action = self.queue.select_or_queue_existing(idx, is_playing);
+                    self.execute_queue_action(action);
+                }
+            }
+            if let Some(idx) = cycle_behavior_idx {
+                self.queue.cycle_entry_end_behavior(idx);
+            }
+            if let Some(idx) = move_up_idx {
+                self.queue.move_up(idx);
+                if let Some(next_i) = self.queue.next_index() {
+                    self.execute_queue_action(QueueAction::PreloadNext(next_i));
+                }
+            }
+            if let Some(idx) = move_down_idx {
+                self.queue.move_down(idx);
+                if let Some(next_i) = self.queue.next_index() {
+                    self.execute_queue_action(QueueAction::PreloadNext(next_i));
+                }
+            }
+            if let Some(idx) = remove_idx {
+                let removed = self.queue.remove(idx, is_playing);
+                if removed && !is_playing {
+                    if let Some(cur_i) = self.queue.current_index {
+                        self.execute_queue_action(QueueAction::LoadArmed(cur_i));
+                    }
+                }
+            }
+        });
+    }
+}
+
+impl Drop for LiveAudioApp {
+    fn drop(&mut self) {
+        self.persist_config();
+        set_show_awake_guard(false);
+    }
+}
+
+fn format_mm_ss(seconds: f64) -> String {
+    let total = seconds.max(0.0).floor() as u64;
+    let mins = total / 60;
+    let secs = total % 60;
+    format!("{mins:02}:{secs:02}")
+}
+
+impl eframe::App for LiveAudioApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_ipc(ctx);
+        self.poll_decoder();
+
+        // Keep 60 FPS meter & clock refresh while audio engine is alive.
+        ctx.request_repaint_after(Duration::from_millis(16));
+
+        let snap = self.engine.as_ref().map(|e| e.telemetry());
+        if let Some(eng) = &mut self.engine {
+            eng.drain_recycled();
+            if let Some(err) = eng.last_stream_error() {
+                self.last_error = Some(err);
+            }
+        }
+
+        // Detect natural end-of-track event for StopAtEnd / Segue / ESPERAR Hold.
+        if let Some(s) = snap {
+            if s.track_finished_seq != self.last_finished_seq {
+                self.last_finished_seq = s.track_finished_seq;
+                let action = self.queue.on_track_finished();
+                self.execute_queue_action(action);
+            }
+        }
+
+        let transport_state = snap
+            .map(|s| s.transport_state)
+            .unwrap_or(TransportState::Stopped);
+        let is_playing = transport_state != TransportState::Stopped;
+        self.handle_shortcuts(ctx, transport_state);
+
+        // Drag & drop of 1 or more files anywhere on the window (RF-01 + RN-02).
+        let dropped_paths: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !dropped_paths.is_empty() {
+            self.handle_incoming_files(dropped_paths);
+        }
+
+        // M3 #3 & #4: Clean 50/50 2-column stage grid (Left = Execution, Right = Setlist)!
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+            ui.columns(2, |cols| {
+                self.render_left_execution_column(&mut cols[0], snap, transport_state, is_playing);
+                self.render_right_setlist_column(&mut cols[1], is_playing);
             });
         });
     }
@@ -1300,7 +1591,7 @@ impl eframe::App for LiveAudioApp {
 fn main() -> eframe::Result<()> {
     let cli_files = ipc::collect_cli_file_args();
 
-    // Enforce Single-Instance (Singleton) before creating any window or audio device!
+    // Enforce Single-Instance (Singleton) before creating any window or audio device.
     let (guard, ipc_rx, wakeup_tx) = match ipc::acquire_or_forward(&cli_files) {
         InstanceRole::ForwardedToExisting => return Ok(()),
         InstanceRole::Primary {
@@ -1313,8 +1604,9 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("LiveAudio — Player de VS (L = Click | R = VS)")
-            .with_inner_size([1060.0, 740.0])
-            .with_min_inner_size([880.0, 620.0]),
+            .with_inner_size([1240.0, 680.0])
+            .with_min_inner_size([980.0, 560.0])
+            .with_icon(Arc::new(generate_app_icon())),
         ..Default::default()
     };
 

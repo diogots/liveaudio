@@ -105,6 +105,8 @@ pub enum AudioCommand {
         trim_r_linear: f32,
     },
     Play,
+    /// Click-free seek to an exact sample frame (works while playing or stopped).
+    Seek(u64),
     /// Click-free quick stop (15 ms cosine fade-out) and rewind to frame 0.
     Stop,
     /// Emergency smooth fade-out (350 ms cosine fade-out) and stop.

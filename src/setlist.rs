@@ -14,15 +14,6 @@ pub enum EndBehavior {
     Segue,
 }
 
-impl EndBehavior {
-    pub fn label(self) -> &'static str {
-        match self {
-            EndBehavior::StopAtEnd => "Pausar ao Fim (Stop at End)",
-            EndBehavior::Segue => "Auto-Próxima (Segue)",
-        }
-    }
-}
-
 /// Single song entry inside the show setlist / execution queue.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetlistEntry {
@@ -68,6 +59,12 @@ pub struct ShowQueue {
     pub entries: Vec<SetlistEntry>,
     /// Index of the currently playing or armed track.
     pub current_index: Option<usize>,
+    /// Stage "ESPERAR / HOLD" toggle: pauses auto-advance (Segue) at the end of the current song
+    /// so the singer can talk to the audience, then resumes on tap.
+    pub hold_auto_advance: bool,
+    /// True once a song finished while `hold_auto_advance` was active, waiting for the operator
+    /// to tap "RETOMAR / ▶" to immediately launch the next track.
+    pub waiting_for_resume: bool,
     next_id: u64,
 }
 
@@ -78,6 +75,8 @@ impl Default for ShowQueue {
             default_end_behavior: EndBehavior::StopAtEnd,
             entries: Vec::new(),
             current_index: None,
+            hold_auto_advance: false,
+            waiting_for_resume: false,
             next_id: 1,
         }
     }
@@ -219,12 +218,52 @@ impl ShowQueue {
         let behavior = self.effective_end_behavior_for_current();
         if let Some(next_idx) = self.next_index() {
             self.current_index = Some(next_idx);
+            if self.hold_auto_advance {
+                // Singer talk hold: arm next song and wait for explicit resume tap!
+                self.waiting_for_resume = true;
+                return QueueAction::LoadArmed(next_idx);
+            }
             match behavior {
                 EndBehavior::Segue => QueueAction::LoadAndPlay(next_idx),
                 EndBehavior::StopAtEnd => QueueAction::LoadArmed(next_idx),
             }
         } else {
+            self.waiting_for_resume = false;
             QueueAction::None
+        }
+    }
+
+    /// Toggle the stage "ESPERAR / ▶ RETOMAR" button:
+    /// - When OFF: enables Hold so auto-advance (`Segue`) pauses cleanly after the current song.
+    /// - When ON and a song already finished waiting: disables Hold and IMMEDIATELY fires the
+    ///   armed next song to resume automatic show sequence!
+    /// - When ON and current song is still playing: cancels Hold so Segue flows uninterrupted.
+    pub fn toggle_hold_or_resume(&mut self, is_playing: bool) -> QueueAction {
+        if !self.hold_auto_advance {
+            self.hold_auto_advance = true;
+            self.waiting_for_resume = false;
+            QueueAction::None
+        } else {
+            let should_resume_now = self.waiting_for_resume && !is_playing;
+            self.hold_auto_advance = false;
+            self.waiting_for_resume = false;
+            if should_resume_now {
+                if let Some(cur_idx) = self.current_index {
+                    return QueueAction::LoadAndPlay(cur_idx);
+                }
+            }
+            QueueAction::None
+        }
+    }
+
+    /// Cycle per-song end behavior override: Inherit -> StopAtEnd -> Segue -> Inherit.
+    pub fn cycle_entry_end_behavior(&mut self, idx: usize) {
+        if let Some(entry) = self.entries.get_mut(idx) {
+            entry.end_behavior = match entry.end_behavior {
+                None => Some(EndBehavior::StopAtEnd),
+                Some(EndBehavior::StopAtEnd) => Some(EndBehavior::Segue),
+                Some(EndBehavior::Segue) => None,
+            };
         }
     }
 
@@ -426,5 +465,33 @@ mod tests {
         assert_eq!(loaded.default_end_behavior, EndBehavior::Segue);
         assert_eq!(loaded.entries.len(), 2);
         assert_eq!(loaded.entries[0].trim_r_db, -2.5);
+    }
+
+    #[test]
+    fn test_hold_esperar_pauses_segue_and_resumes_on_click() {
+        let mut q = ShowQueue::default();
+        q.default_end_behavior = EndBehavior::Segue;
+        q.add_files(
+            vec![PathBuf::from("m1.wav"), PathBuf::from("m2.wav"), PathBuf::from("m3.wav")],
+            false,
+        );
+
+        // Operator activates ESPERAR mid-song while m1 is playing.
+        assert_eq!(q.toggle_hold_or_resume(true), QueueAction::None);
+        assert!(q.hold_auto_advance);
+        assert!(!q.waiting_for_resume);
+
+        // m1 ends naturally: despite Segue mode, player holds at m2 (armed, not playing).
+        assert_eq!(q.on_track_finished(), QueueAction::LoadArmed(1));
+        assert_eq!(q.current_index, Some(1));
+        assert!(q.waiting_for_resume);
+
+        // Singer finishes talking -> operator clicks RETOMAR: immediately plays m2 and resumes Segue!
+        assert_eq!(q.toggle_hold_or_resume(false), QueueAction::LoadAndPlay(1));
+        assert!(!q.hold_auto_advance);
+        assert!(!q.waiting_for_resume);
+
+        // m2 ends naturally: now Segue fires m3 automatically again.
+        assert_eq!(q.on_track_finished(), QueueAction::LoadAndPlay(2));
     }
 }

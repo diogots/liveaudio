@@ -597,6 +597,16 @@ fn run_wasapi_thread(
                         dsp.start_play();
                     }
                 }
+                AudioCommand::Seek(target_frame) => {
+                    if let Some(ref track) = active_track {
+                        let max_frame = track.frame_count().saturating_sub(1);
+                        cursor_frame = (target_frame as usize).min(max_frame);
+                        telemetry
+                            .position_frames
+                            .store(cursor_frame as u64, Ordering::Relaxed);
+                        dsp.trigger_seek_micro_fade();
+                    }
+                }
                 AudioCommand::Stop => dsp.trigger_stop(),
                 AudioCommand::PanicStop => dsp.trigger_panic_stop(),
                 AudioCommand::SetGainL(g) => dsp.set_gain_l(g),
