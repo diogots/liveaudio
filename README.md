@@ -95,6 +95,7 @@ Compilado com **`+crt-static`** (sem nem exigir `VCRUNTIME140.dll`). Copie somen
 | **`←`** / **`↑`** | Música anterior |
 | **`M`** | Mute / Unmute **Canal L (Click)** |
 | **`Shift + M`** | Mute / Unmute **Canal R (VS)** |
+| **`Ctrl + F`** | **Buscar música** no setlist (sem distinção de acentos; `Esc` limpa a busca) |
 
 ---
 

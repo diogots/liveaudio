@@ -21,6 +21,7 @@ pub enum IconKind {
     ResumePlay,
     SegueLoop,
     StopEnd,
+    Search,
 }
 
 /// Draw a crisp geometric vector icon inside `rect`.
@@ -159,6 +160,18 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, kind: IconKind, color: Co
                 [Pos2::new(c.x + r * 0.7, c.y - r * 0.7), Pos2::new(c.x + r * 0.7, c.y + r * 0.7)],
                 stroke,
             );
+        }
+        IconKind::Search => {
+            // Magnifying glass vector icon
+            let lens_center = Pos2::new(c.x - r * 0.2, c.y - r * 0.2);
+            let lens_r = r * 0.58;
+            painter.circle_stroke(lens_center, lens_r, thin);
+            let handle_start = Pos2::new(
+                lens_center.x + lens_r * 0.72,
+                lens_center.y + lens_r * 0.72,
+            );
+            let handle_end = Pos2::new(c.x + r * 0.88, c.y + r * 0.88);
+            painter.line_segment([handle_start, handle_end], stroke);
         }
     }
 }

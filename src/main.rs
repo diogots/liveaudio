@@ -26,8 +26,8 @@ use crate::config::AppConfig;
 use crate::ipc::{InstanceRole, IpcEvent, SingleInstanceGuard};
 use crate::setlist::{EndBehavior, QueueAction, ShowQueue};
 use crate::ui_widgets::{
-    draw_seek_scrubber, draw_vu_meter, generate_app_icon, vector_icon_button, vector_text_button,
-    IconKind,
+    draw_seek_scrubber, draw_vu_meter, generate_app_icon, paint_icon, vector_icon_button,
+    vector_text_button, IconKind,
 };
 use eframe::egui::{self, Color32, RichText, Vec2};
 use std::collections::{HashMap, VecDeque};
@@ -73,6 +73,8 @@ struct LiveAudioApp {
     stage_locked: bool,
 
     queue: ShowQueue,
+    setlist_search: String,
+    focus_search_requested: bool,
     last_setlist_path: Option<PathBuf>,
     decoded_cache: HashMap<PathBuf, Arc<DecodedTrack>>,
     cache_order: VecDeque<PathBuf>,
@@ -151,6 +153,8 @@ impl LiveAudioApp {
             show_soundcheck_panel: saved_cfg.show_soundcheck_panel,
             stage_locked: false,
             queue,
+            setlist_search: String::new(),
+            focus_search_requested: false,
             last_setlist_path: saved_cfg.last_setlist_path,
             decoded_cache: HashMap::new(),
             cache_order: VecDeque::new(),
@@ -513,7 +517,9 @@ impl LiveAudioApp {
         let mut toggle_mute_r = false;
 
         ctx.input(|i| {
-            if i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::F12) {
+            if i.modifiers.ctrl && i.key_pressed(egui::Key::F) {
+                self.focus_search_requested = true;
+            } else if i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::F12) {
                 panic = true;
             } else if i.key_pressed(egui::Key::Space) {
                 play_stop = true;
@@ -1121,15 +1127,34 @@ impl LiveAudioApp {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_min_height(ui.available_height());
 
+            let is_filtered = !self.setlist_search.trim().is_empty();
+            let matching_count = if is_filtered {
+                self.queue
+                    .entries
+                    .iter()
+                    .filter(|e| e.matches_query(&self.setlist_search))
+                    .count()
+            } else {
+                self.queue.entries.len()
+            };
+
             ui.horizontal(|ui| {
-                ui.heading(
-                    RichText::new(format!(
+                let heading_text = if is_filtered {
+                    format!(
+                        "Lista de Execução ({matching_count} de {} música(s))",
+                        self.queue.entries.len()
+                    )
+                } else {
+                    format!(
                         "Lista de Execução ({} música(s))",
                         self.queue.entries.len()
-                    ))
-                    .strong()
-                    .size(18.0)
-                    .color(Color32::WHITE),
+                    )
+                };
+                ui.heading(
+                    RichText::new(heading_text)
+                        .strong()
+                        .size(18.0)
+                        .color(Color32::WHITE),
                 );
             });
 
@@ -1235,6 +1260,54 @@ impl LiveAudioApp {
                 .color(Color32::from_gray(145)),
             );
 
+            // Textual search bar (accent-insensitive, case-insensitive, multi-token, Ctrl+F)
+            ui.horizontal(|ui| {
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(22.0, 32.0), egui::Sense::hover());
+                paint_icon(
+                    ui.painter(),
+                    icon_rect.shrink(3.0),
+                    IconKind::Search,
+                    if is_filtered {
+                        Color32::from_rgb(75, 190, 255)
+                    } else {
+                        Color32::from_gray(160)
+                    },
+                );
+
+                let clear_reserved = if self.setlist_search.is_empty() { 8.0 } else { 44.0 };
+                let input_w = (ui.available_width() - clear_reserved).max(120.0);
+                let search_resp = ui.add_sized(
+                    Vec2::new(input_w, 32.0),
+                    egui::TextEdit::singleline(&mut self.setlist_search)
+                        .hint_text("Buscar música no setlist... [Ctrl+F]"),
+                );
+
+                if self.focus_search_requested {
+                    search_resp.request_focus();
+                    self.focus_search_requested = false;
+                }
+                if search_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.setlist_search.clear();
+                    search_resp.surrender_focus();
+                }
+
+                if !self.setlist_search.is_empty()
+                    && vector_icon_button(
+                        ui,
+                        IconKind::TrashX,
+                        Vec2::new(32.0, 32.0),
+                        Color32::from_rgb(70, 56, 62),
+                        Color32::WHITE,
+                        true,
+                        "Limpar busca [Esc]",
+                    )
+                    .clicked()
+                {
+                    self.setlist_search.clear();
+                }
+            });
+
             ui.separator();
 
             let mut clicked_row: Option<usize> = None;
@@ -1273,7 +1346,37 @@ impl LiveAudioApp {
                         return;
                     }
 
+                    if is_filtered && matching_count == 0 {
+                        ui.add_space(32.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Nenhuma música encontrada para \"{}\"",
+                                    self.setlist_search.trim()
+                                ))
+                                .strong()
+                                .size(15.5)
+                                .color(Color32::from_gray(175)),
+                            );
+                            ui.add_space(8.0);
+                            if ui
+                                .add(
+                                    egui::Button::new("Limpar busca")
+                                        .min_size(Vec2::new(130.0, 36.0)),
+                                )
+                                .clicked()
+                            {
+                                self.setlist_search.clear();
+                            }
+                        });
+                        return;
+                    }
+
+                    let search_query = self.setlist_search.clone();
                     for (idx, entry) in self.queue.entries.iter_mut().enumerate() {
+                        if is_filtered && !entry.matches_query(&search_query) {
+                            continue;
+                        }
                         let is_cur = current_idx == Some(idx);
                         let is_next = next_idx == Some(idx);
                         let is_loading = self.decoding_entry_ids.contains(&entry.id);
@@ -1365,8 +1468,12 @@ impl LiveAudioApp {
                                                 Vec2::new(32.0, 32.0),
                                                 Color32::from_rgb(50, 56, 68),
                                                 Color32::WHITE,
-                                                can_edit && idx + 1 < total_rows,
-                                                "Descer na lista",
+                                                can_edit && !is_filtered && idx + 1 < total_rows,
+                                                if is_filtered {
+                                                    "Limpe a busca para reordenar"
+                                                } else {
+                                                    "Descer na lista"
+                                                },
                                             )
                                             .clicked()
                                             {
@@ -1379,8 +1486,12 @@ impl LiveAudioApp {
                                                 Vec2::new(32.0, 32.0),
                                                 Color32::from_rgb(50, 56, 68),
                                                 Color32::WHITE,
-                                                can_edit && idx > 0,
-                                                "Subir na lista",
+                                                can_edit && !is_filtered && idx > 0,
+                                                if is_filtered {
+                                                    "Limpe a busca para reordenar"
+                                                } else {
+                                                    "Subir na lista"
+                                                },
                                             )
                                             .clicked()
                                             {

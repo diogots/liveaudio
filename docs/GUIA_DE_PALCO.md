@@ -53,6 +53,7 @@ Manual prático para preparar o notebook Windows, conferir o isolamento **L (Cli
 | **`←`** ou **`↑`** | Voltar / armar música **Anterior** |
 | **`M`** | **Mute / Unmute Canal L** (Click / Guia) |
 | **`Shift + M`** | **Mute / Unmute Canal R** (VS Mono / PA) |
+| **`Ctrl + F`** | **Buscar música** na lista do setlist (ignora acentos; `Esc` limpa/sai da busca) |
 
 ---
 

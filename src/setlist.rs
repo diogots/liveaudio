@@ -31,6 +31,48 @@ pub struct SetlistEntry {
     pub missing_on_disk: bool,
 }
 
+/// Fold common Latin/Portuguese diacritics and lowercase for fast, forgiving stage search.
+fn normalize_search_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars().flat_map(|c| c.to_lowercase()) {
+        let mapped = match ch {
+            'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            'ñ' => 'n',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+impl SetlistEntry {
+    /// Returns true when all whitespace-separated query tokens match this song's title
+    /// or filename (case-insensitive and accent-insensitive).
+    pub fn matches_query(&self, query: &str) -> bool {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return true;
+        }
+        let haystack_title = normalize_search_text(&self.title);
+        let haystack_file = self
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(normalize_search_text)
+            .unwrap_or_default();
+
+        let normalized_query = normalize_search_text(trimmed);
+        normalized_query
+            .split_whitespace()
+            .all(|token| haystack_title.contains(token) || haystack_file.contains(token))
+    }
+}
+
 /// Action returned by `ShowQueue` telling the app/engine what to decode or play.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueueAction {
@@ -493,5 +535,29 @@ mod tests {
 
         // m2 ends naturally: now Segue fires m3 automatically again.
         assert_eq!(q.on_track_finished(), QueueAction::LoadAndPlay(2));
+    }
+
+    #[test]
+    fn test_setlist_search_accent_and_case_insensitive_multi_token() {
+        let mut q = ShowQueue::default();
+        q.add_files(
+            vec![
+                PathBuf::from("01 - Coração Partido (Ao Vivo).mp3"),
+                PathBuf::from("02 - Só Você.wma"),
+                PathBuf::from("03 - Evidências_48k.wav"),
+            ],
+            false,
+        );
+
+        assert!(q.entries[0].matches_query(""));
+        assert!(q.entries[0].matches_query("coracao"));
+        assert!(q.entries[0].matches_query("CORA vivo"));
+        assert!(!q.entries[0].matches_query("evidencias"));
+
+        assert!(q.entries[1].matches_query("so voce"));
+        assert!(q.entries[1].matches_query("VOCÊ"));
+
+        assert!(q.entries[2].matches_query("evidencias wav"));
+        assert!(!q.entries[2].matches_query("evidencias mp3"));
     }
 }
