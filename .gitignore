@@ -19,12 +19,12 @@ __pycache__/
 *.ogg
 *.opus
 
+# Local AI agent skills/workspace config
+.agents/
+
 # IDE & OS metadata
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
 *.log
-
-# Local AI agent skills/workspace config
-.agents/

@@ -123,7 +123,6 @@ cargo build --release
 - 📄 [Termo de Abertura do Projeto (TAP)](./docs/TERMO_DE_ABERTURA.md)
 - 📋 [Especificação de Requisitos de Software (ERS)](./docs/REQUISITOS.md)
 - 🎤 [Guia Rápido de Palco & Soundcheck](./docs/GUIA_DE_PALCO.md)
-- 🤖 Skills de engenharia e QA de áudio nativo em [`.agents/skills/`](./.agents/skills/)
 
 ---
 
