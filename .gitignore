@@ -1,0 +1,29 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Python helper caches
+__pycache__/
+*.py[cod]
+.venv/
+
+# Large audio / show stem assets (keep show tracks outside git history)
+*.wav
+*.flac
+*.aif
+*.aiff
+*.mp3
+*.m4a
+*.ogg
+*.opus
+
+# IDE & OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log
+
+# Local AI agent skills/workspace config
+.agents/
