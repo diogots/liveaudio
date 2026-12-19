@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub selected_device_id: Option<String>,
@@ -16,6 +20,12 @@ pub struct AppConfig {
     pub default_end_behavior: EndBehavior,
     pub show_soundcheck_panel: bool,
     pub last_setlist_path: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub trim_trailing_silence: bool,
+    #[serde(default = "default_true")]
+    pub tts_preroll_enabled: bool,
+    #[serde(default)]
+    pub inter_song_gap_sec: f32,
 }
 
 impl Default for AppConfig {
@@ -28,6 +38,9 @@ impl Default for AppConfig {
             default_end_behavior: EndBehavior::StopAtEnd,
             show_soundcheck_panel: true,
             last_setlist_path: None,
+            trim_trailing_silence: true,
+            tts_preroll_enabled: true,
+            inter_song_gap_sec: 0.0,
         }
     }
 }

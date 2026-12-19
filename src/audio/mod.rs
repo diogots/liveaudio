@@ -69,6 +69,9 @@ pub struct TrackMetadata {
     pub sample_rate: u32,
     pub original_channels: u16,
     pub duration_sec: f64,
+    /// Effective duration after trimming trailing silence detected on R (VS).
+    #[serde(default)]
+    pub trimmed_duration_sec: f64,
     pub is_lossy: bool,
     pub was_resampled: bool,
     pub is_mono_warning: bool,
@@ -83,11 +86,23 @@ pub struct DecodedTrack {
     pub metadata: TrackMetadata,
     pub left: Vec<f32>,
     pub right: Vec<f32>,
+    /// Effective end frame computed by scanning `right` (VS) backwards for trailing silence
+    /// plus a safety reverb/tail margin. Always `<= frame_count()`.
+    pub trimmed_end_frame: usize,
 }
 
 impl DecodedTrack {
     pub fn frame_count(&self) -> usize {
         self.left.len().min(self.right.len())
+    }
+
+    pub fn effective_frame_count(&self, trim_trailing_silence: bool) -> usize {
+        let total = self.frame_count();
+        if trim_trailing_silence {
+            self.trimmed_end_frame.min(total)
+        } else {
+            total
+        }
     }
 }
 
@@ -98,11 +113,15 @@ pub enum AudioCommand {
     LoadActiveTrack {
         track: Arc<DecodedTrack>,
         trim_r_linear: f32,
+        /// Optional pre-synthesized mono voice announcement played ONLY on L (Click) before frame 0.
+        preroll_l: Option<Arc<Vec<f32>>>,
     },
     /// Atomically load a track at frame 0 and begin click-free playback immediately.
     LoadAndPlay {
         track: Arc<DecodedTrack>,
         trim_r_linear: f32,
+        /// Optional pre-synthesized mono voice announcement played ONLY on L (Click) before frame 0.
+        preroll_l: Option<Arc<Vec<f32>>>,
     },
     Play,
     /// Click-free seek to an exact sample frame (works while playing or stopped).
@@ -116,6 +135,7 @@ pub enum AudioCommand {
     SetMuteL(bool),
     SetMuteR(bool),
     SetTrackTrimR(f32),
+    SetTrimTrailingSilence(bool),
     SetTestTone(TestToneChannel),
     ResetTelemetry,
 }
@@ -182,6 +202,7 @@ pub struct TelemetrySnapshot {
 
 impl AudioTelemetry {
     pub fn snapshot(&self) -> TelemetrySnapshot {
+        let track_finished_seq = self.track_finished_seq.load(Ordering::Acquire);
         TelemetrySnapshot {
             underrun_count: self.underrun_count.load(Ordering::Relaxed),
             callback_load_pct: self.callback_load_x100.load(Ordering::Relaxed) as f32 / 100.0,
@@ -198,7 +219,7 @@ impl AudioTelemetry {
             ),
             sample_rate: self.sample_rate.load(Ordering::Relaxed),
             buffer_frames: self.buffer_frames.load(Ordering::Relaxed),
-            track_finished_seq: self.track_finished_seq.load(Ordering::Relaxed),
+            track_finished_seq,
         }
     }
 

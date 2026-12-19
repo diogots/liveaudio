@@ -101,6 +101,7 @@ pub fn list_output_devices() -> Result<Vec<OutputDeviceInfo>, String> {
 pub struct AudioEngine {
     cmd_tx: Producer<AudioCommand>,
     recycle_rx: Consumer<Arc<DecodedTrack>>,
+    recycle_preroll_rx: Consumer<Arc<Vec<f32>>>,
     telemetry: Arc<AudioTelemetry>,
     stop_flag: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -119,6 +120,7 @@ impl AudioEngine {
     ) -> Result<Self, String> {
         let (cmd_tx, cmd_rx) = RingBuffer::<AudioCommand>::new(128);
         let (recycle_tx, recycle_rx) = RingBuffer::<Arc<DecodedTrack>>::new(32);
+        let (recycle_preroll_tx, recycle_preroll_rx) = RingBuffer::<Arc<Vec<f32>>>::new(32);
         let telemetry = Arc::new(AudioTelemetry::default());
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stream_error = Arc::new(std::sync::Mutex::new(None));
@@ -139,6 +141,7 @@ impl AudioEngine {
                     preferred_sample_rate,
                     cmd_rx,
                     recycle_tx,
+                    recycle_preroll_tx,
                     tel_rt,
                     stop_rt,
                     err_rt,
@@ -153,6 +156,7 @@ impl AudioEngine {
                         preferred_sample_rate,
                         cmd_rx,
                         recycle_tx,
+                        recycle_preroll_tx,
                         tel_rt,
                         stop_rt,
                         err_rt,
@@ -169,6 +173,7 @@ impl AudioEngine {
         Ok(Self {
             cmd_tx,
             recycle_rx,
+            recycle_preroll_rx,
             telemetry,
             stop_flag,
             thread: Some(thread),
@@ -183,10 +188,13 @@ impl AudioEngine {
         self.cmd_tx.push(cmd).is_ok()
     }
 
-    /// Drop retired track buffers safely on the caller/UI thread (never on RT thread).
+    /// Drop retired track & preroll buffers safely on the caller/UI thread (never on RT thread).
     pub fn drain_recycled(&mut self) {
         while let Ok(retired) = self.recycle_rx.pop() {
             drop(retired);
+        }
+        while let Ok(retired_preroll) = self.recycle_preroll_rx.pop() {
+            drop(retired_preroll);
         }
     }
 
@@ -401,6 +409,7 @@ fn run_wasapi_thread(
     preferred_sr: u32,
     mut cmd_rx: Consumer<AudioCommand>,
     mut recycle_tx: Producer<Arc<DecodedTrack>>,
+    mut recycle_preroll_tx: Producer<Arc<Vec<f32>>>,
     telemetry: Arc<AudioTelemetry>,
     stop_flag: Arc<AtomicBool>,
     stream_error: Arc<std::sync::Mutex<Option<String>>>,
@@ -539,7 +548,11 @@ fn run_wasapi_thread(
     // Real-time DSP & transport state (all stack/pre-allocated, zero heap ops inside loop).
     let mut dsp = SplitLrProcessor::new(sample_rate);
     let mut active_track: Option<Arc<DecodedTrack>> = None;
+    let mut active_preroll: Option<Arc<Vec<f32>>> = None;
     let mut cursor_frame: usize = 0;
+    let mut preroll_cursor: usize = 0;
+    let mut trim_trailing_silence: bool = true;
+    let mut auto_end_pending: bool = false;
 
     let mut meter_peak_l = 0.0f32;
     let mut meter_peak_r = 0.0f32;
@@ -562,13 +575,19 @@ fn run_wasapi_thread(
                 AudioCommand::LoadActiveTrack {
                     track: new_track,
                     trim_r_linear,
+                    preroll_l,
                 } => {
-                    let total = new_track.frame_count() as u64;
+                    let total = new_track.effective_frame_count(trim_trailing_silence) as u64;
                     if let Some(old) = active_track.replace(new_track) {
                         // Defer drop off the RT thread via lock-free recycle queue!
                         let _ = recycle_tx.push(old);
                     }
+                    if let Some(old_pre) = std::mem::replace(&mut active_preroll, preroll_l) {
+                        let _ = recycle_preroll_tx.push(old_pre);
+                    }
                     cursor_frame = 0;
+                    preroll_cursor = 0;
+                    auto_end_pending = false;
                     dsp.set_track_trim_r(trim_r_linear);
                     telemetry.position_frames.store(0, Ordering::Relaxed);
                     telemetry.total_frames.store(total, Ordering::Relaxed);
@@ -576,44 +595,74 @@ fn run_wasapi_thread(
                 AudioCommand::LoadAndPlay {
                     track: new_track,
                     trim_r_linear,
+                    preroll_l,
                 } => {
-                    let total = new_track.frame_count() as u64;
+                    let was_playing = dsp.transport_state() != TransportState::Stopped;
+                    let total = new_track.effective_frame_count(trim_trailing_silence) as u64;
                     if let Some(old) = active_track.replace(new_track) {
                         let _ = recycle_tx.push(old);
                     }
+                    if let Some(old_pre) = std::mem::replace(&mut active_preroll, preroll_l) {
+                        let _ = recycle_preroll_tx.push(old_pre);
+                    }
                     cursor_frame = 0;
+                    preroll_cursor = 0;
+                    auto_end_pending = false;
                     dsp.set_track_trim_r(trim_r_linear);
                     telemetry.position_frames.store(0, Ordering::Relaxed);
                     telemetry.total_frames.store(total, Ordering::Relaxed);
                     if total > 0 {
                         dsp.start_play();
+                        if was_playing {
+                            dsp.trigger_seek_micro_fade();
+                        }
                     }
                 }
                 AudioCommand::Play => {
                     if let Some(ref track) = active_track {
-                        if cursor_frame >= track.frame_count() {
+                        let effective_total = track.effective_frame_count(trim_trailing_silence);
+                        if cursor_frame >= effective_total {
                             cursor_frame = 0;
+                            preroll_cursor = 0;
                         }
+                        auto_end_pending = false;
                         dsp.start_play();
                     }
                 }
                 AudioCommand::Seek(target_frame) => {
                     if let Some(ref track) = active_track {
-                        let max_frame = track.frame_count().saturating_sub(1);
+                        let effective_total = track.effective_frame_count(trim_trailing_silence);
+                        let max_frame = effective_total.saturating_sub(1);
                         cursor_frame = (target_frame as usize).min(max_frame);
+                        // Seeking explicitly into the track bypasses the title preroll announcement.
+                        preroll_cursor = active_preroll.as_ref().map(|p| p.len()).unwrap_or(0);
+                        auto_end_pending = false;
                         telemetry
                             .position_frames
                             .store(cursor_frame as u64, Ordering::Relaxed);
                         dsp.trigger_seek_micro_fade();
                     }
                 }
-                AudioCommand::Stop => dsp.trigger_stop(),
-                AudioCommand::PanicStop => dsp.trigger_panic_stop(),
+                AudioCommand::Stop => {
+                    auto_end_pending = false;
+                    dsp.trigger_stop();
+                }
+                AudioCommand::PanicStop => {
+                    auto_end_pending = false;
+                    dsp.trigger_panic_stop();
+                }
                 AudioCommand::SetGainL(g) => dsp.set_gain_l(g),
                 AudioCommand::SetGainR(g) => dsp.set_gain_r(g),
                 AudioCommand::SetMuteL(m) => dsp.set_mute_l(m),
                 AudioCommand::SetMuteR(m) => dsp.set_mute_r(m),
                 AudioCommand::SetTrackTrimR(t) => dsp.set_track_trim_r(t),
+                AudioCommand::SetTrimTrailingSilence(enabled) => {
+                    trim_trailing_silence = enabled;
+                    if let Some(ref track) = active_track {
+                        let total = track.effective_frame_count(trim_trailing_silence) as u64;
+                        telemetry.total_frames.store(total, Ordering::Relaxed);
+                    }
+                }
                 AudioCommand::SetTestTone(ch) => dsp.set_test_tone(ch),
                 AudioCommand::ResetTelemetry => telemetry.reset_sticky(),
             }
@@ -646,19 +695,55 @@ fn run_wasapi_thread(
         // 3. Render stereo frames with strict L/R separation.
         for f in 0..frames_to_write {
             let (in_l, in_r) = if dsp.transport_state() != TransportState::Stopped {
-                if let Some(ref track) = active_track {
-                    let total = track.frame_count();
-                    if cursor_frame < total {
+                if let Some(ref preroll) = active_preroll {
+                    if preroll_cursor < preroll.len() {
+                        let s_l = preroll[preroll_cursor];
+                        preroll_cursor += 1;
+                        // RN-01: Preroll announcement plays EXCLUSIVELY on L (Click); R (VS/PA) is 0.0!
+                        (s_l, 0.0)
+                    } else if let Some(ref track) = active_track {
+                        let raw_total = track.frame_count();
+                        let effective_total = track.effective_frame_count(trim_trailing_silence);
+                        if cursor_frame < raw_total {
+                            let s = (track.left[cursor_frame], track.right[cursor_frame]);
+                            cursor_frame += 1;
+                            if cursor_frame >= effective_total
+                                && dsp.transport_state() == TransportState::Playing
+                            {
+                                // Reached effective end (full or trimmed R silence) — fade out click-free
+                                // and fire track_finished_seq once the 15 ms cosine fade completes.
+                                auto_end_pending = true;
+                                dsp.trigger_stop();
+                            }
+                            s
+                        } else {
+                            if dsp.transport_state() == TransportState::Playing {
+                                auto_end_pending = true;
+                                dsp.trigger_stop();
+                            }
+                            (0.0, 0.0)
+                        }
+                    } else {
+                        (0.0, 0.0)
+                    }
+                } else if let Some(ref track) = active_track {
+                    let raw_total = track.frame_count();
+                    let effective_total = track.effective_frame_count(trim_trailing_silence);
+                    if cursor_frame < raw_total {
                         let s = (track.left[cursor_frame], track.right[cursor_frame]);
                         cursor_frame += 1;
-                        if cursor_frame >= total && dsp.transport_state() == TransportState::Playing
+                        if cursor_frame >= effective_total
+                            && dsp.transport_state() == TransportState::Playing
                         {
-                            // Reached end of track cleanly — notify queue for StopAtEnd / Segue.
+                            auto_end_pending = true;
                             dsp.trigger_stop();
-                            telemetry.track_finished_seq.fetch_add(1, Ordering::Release);
                         }
                         s
                     } else {
+                        if dsp.transport_state() == TransportState::Playing {
+                            auto_end_pending = true;
+                            dsp.trigger_stop();
+                        }
                         (0.0, 0.0)
                     }
                 } else {
@@ -671,6 +756,16 @@ fn run_wasapi_thread(
             let (out_l, out_r, fade_done) = dsp.process_frame(in_l, in_r);
             if fade_done {
                 cursor_frame = 0;
+                preroll_cursor = 0;
+                if auto_end_pending {
+                    auto_end_pending = false;
+                    // Publish Stopped state BEFORE Release-incrementing track_finished_seq
+                    // so the UI never observes a stale FadingOut state alongside the finish event.
+                    telemetry
+                        .transport_state
+                        .store(TransportState::Stopped as u8, Ordering::Relaxed);
+                    telemetry.track_finished_seq.fetch_add(1, Ordering::Release);
+                }
             }
 
             block_peak_l = block_peak_l.max(out_l.abs());
@@ -714,9 +809,14 @@ fn run_wasapi_thread(
             telemetry.clip_r.store(true, Ordering::Relaxed);
         }
 
+        let display_pos = if let Some(ref track) = active_track {
+            cursor_frame.min(track.effective_frame_count(trim_trailing_silence)) as u64
+        } else {
+            cursor_frame as u64
+        };
         telemetry
             .position_frames
-            .store(cursor_frame as u64, Ordering::Relaxed);
+            .store(display_pos, Ordering::Relaxed);
         telemetry
             .transport_state
             .store(dsp.transport_state() as u8, Ordering::Relaxed);
@@ -738,6 +838,9 @@ fn run_wasapi_thread(
     let _ = audio_client.stop_stream();
     if let Some(old) = active_track.take() {
         let _ = recycle_tx.push(old);
+    }
+    if let Some(old_pre) = active_preroll.take() {
+        let _ = recycle_preroll_tx.push(old_pre);
     }
     if let Some(h) = mmcss_handle {
         let _ = unsafe { AvRevertMmThreadCharacteristics(h) };

@@ -23,6 +23,61 @@ pub struct RawDecodedAudio {
     pub is_lossy: bool,
 }
 
+/// Trailing silence detection constants (applied ONLY to channel R / VS).
+/// - RMS window of 50 ms ignores isolated 1-sample clicks/glitches.
+/// - Threshold of -45 dBFS RMS safely ignores MP3/WMA noise floor & dither.
+/// - 400 ms safety tail margin preserves natural reverb / cymbal decay.
+/// - Only trims if at least 1.0 s of trailing silence is removed.
+const TRAILING_SILENCE_THRESHOLD_DBFS: f32 = -45.0;
+const TRAILING_SILENCE_WINDOW_MS: f64 = 50.0;
+const TRAILING_SILENCE_TAIL_PAD_MS: f64 = 400.0;
+const TRAILING_SILENCE_MIN_SAVING_MS: f64 = 1000.0;
+
+/// Scan `right` (VS channel) backwards from the end to find where musical content stops,
+/// returning the effective end frame (with a 400 ms safety tail margin).
+///
+/// Safety guarantees:
+/// - Never inspects `left` (Click), so long trailing click-only tails are trimmed cleanly.
+/// - If the entire R channel is below threshold (e.g., click-only track), returns `right.len()`
+///   so playback is never truncated to 0.
+pub fn detect_trailing_silence_end_frame(right: &[f32], sample_rate: u32) -> usize {
+    let total = right.len();
+    if total == 0 || sample_rate == 0 {
+        return total;
+    }
+
+    let sr = sample_rate as f64;
+    let window_frames = ((TRAILING_SILENCE_WINDOW_MS * 0.001 * sr).round() as usize).max(1);
+    let tail_pad_frames = (TRAILING_SILENCE_TAIL_PAD_MS * 0.001 * sr).round() as usize;
+    let min_saving_frames = (TRAILING_SILENCE_MIN_SAVING_MS * 0.001 * sr).round() as usize;
+
+    let thresh_linear = 10.0f32.powf(TRAILING_SILENCE_THRESHOLD_DBFS / 20.0);
+    let thresh_sq = thresh_linear * thresh_linear;
+
+    let mut end = total;
+    while end > 0 {
+        let start = end.saturating_sub(window_frames);
+        let slice = &right[start..end];
+        let mut sum_sq = 0.0f32;
+        for &s in slice {
+            sum_sq += s * s;
+        }
+        let mean_sq = sum_sq / slice.len() as f32;
+        if mean_sq >= thresh_sq {
+            let candidate = end.saturating_add(tail_pad_frames).min(total);
+            return if total.saturating_sub(candidate) >= min_saving_frames {
+                candidate
+            } else {
+                total
+            };
+        }
+        end = start;
+    }
+
+    // Fail-safe: entire R channel was silent (e.g., click-only guide track) — do not truncate to 0.
+    total
+}
+
 /// Decode any supported audio file (`.wav`, `.flac`, `.mp3`, `.wma`, `.m4a`, `.ogg`)
 /// and resample to `target_sample_rate` while strictly preserving L/R separation.
 pub fn decode_audio_file(path: &Path, target_sample_rate: u32) -> Result<DecodedTrack, String> {
@@ -77,7 +132,10 @@ pub fn decode_audio_file(path: &Path, target_sample_rate: u32) -> Result<Decoded
     };
 
     let frames = left.len().min(right.len());
-    let duration_sec = frames as f64 / target_sample_rate.max(1) as f64;
+    let sr_f64 = target_sample_rate.max(1) as f64;
+    let duration_sec = frames as f64 / sr_f64;
+    let trimmed_end_frame = detect_trailing_silence_end_frame(&right[..frames], target_sample_rate);
+    let trimmed_duration_sec = trimmed_end_frame as f64 / sr_f64;
     let title = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -93,12 +151,14 @@ pub fn decode_audio_file(path: &Path, target_sample_rate: u32) -> Result<Decoded
             sample_rate: target_sample_rate,
             original_channels: raw.original_channels,
             duration_sec,
+            trimmed_duration_sec,
             is_lossy: raw.is_lossy,
             was_resampled,
             is_mono_warning,
         },
         left,
         right,
+        trimmed_end_frame,
     })
 }
 
@@ -255,5 +315,54 @@ mod tests {
     fn test_decode_wma_44k_via_media_foundation() {
         #[cfg(windows)]
         assert_decode_fixture("wma", &["-c:a", "wmav2", "-b:a", "192k"], 44_100, true);
+    }
+
+    #[test]
+    fn test_trailing_silence_detection_trims_tail_with_safety_margin() {
+        let sr = 48_000u32;
+        // 5 s of musical signal (-12 dBFS sine) + 10 s of faint MP3 noise floor (-60 dBFS).
+        let active_frames = sr as usize * 5;
+        let silent_frames = sr as usize * 10;
+        let mut right = vec![0.0f32; active_frames + silent_frames];
+        for (i, s) in right[..active_frames].iter_mut().enumerate() {
+            *s = (std::f32::consts::TAU * 440.0 * i as f32 / sr as f32).sin() * 0.25;
+        }
+        // Add -60 dBFS noise floor (0.001 amplitude) to the trailing 10 s.
+        for (i, s) in right[active_frames..].iter_mut().enumerate() {
+            *s = if i % 2 == 0 { 0.0008 } else { -0.0008 };
+        }
+
+        let start = std::time::Instant::now();
+        let trimmed = detect_trailing_silence_end_frame(&right, sr);
+        let elapsed_us = start.elapsed().as_micros();
+
+        // Should end near 5.4 s (5.0 s audio + 0.4 s safety tail margin).
+        let trimmed_sec = trimmed as f64 / sr as f64;
+        eprintln!(
+            "[SILENCE BENCH] 10s trailing silence scan took {elapsed_us} us -> trimmed to {trimmed_sec:.3}s"
+        );
+        assert!(
+            (5.35..=5.50).contains(&trimmed_sec),
+            "expected trimmed end ~5.40s, got {trimmed_sec:.3}s (scan took {elapsed_us} us)"
+        );
+    }
+
+    #[test]
+    fn test_trailing_silence_ignores_short_tail_and_all_silent_failsafe() {
+        let sr = 48_000u32;
+        // 3 s active + 0.8 s silence -> saving < 1.0 s -> should keep full length.
+        let mut short_tail = vec![0.2f32; sr as usize * 3];
+        short_tail.extend(vec![0.0f32; (sr as f64 * 0.8) as usize]);
+        assert_eq!(
+            detect_trailing_silence_end_frame(&short_tail, sr),
+            short_tail.len()
+        );
+
+        // 100% silent R (e.g., click-only track) -> fail-safe must keep full length, never 0!
+        let all_silent = vec![0.0f32; sr as usize * 5];
+        assert_eq!(
+            detect_trailing_silence_end_frame(&all_silent, sr),
+            all_silent.len()
+        );
     }
 }

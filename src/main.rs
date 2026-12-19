@@ -15,6 +15,7 @@ mod config;
 mod decoder;
 mod ipc;
 mod setlist;
+mod tts;
 mod ui_widgets;
 
 use crate::audio::engine::{list_output_devices, set_show_awake_guard, AudioEngine};
@@ -25,12 +26,13 @@ use crate::audio::{
 use crate::config::AppConfig;
 use crate::ipc::{InstanceRole, IpcEvent, SingleInstanceGuard};
 use crate::setlist::{EndBehavior, QueueAction, ShowQueue};
+use crate::tts::{clean_title_for_speech, spawn_tts_worker, TtsRequest, TtsResponse};
 use crate::ui_widgets::{
     draw_seek_scrubber, draw_vu_meter, generate_app_icon, paint_icon, vector_icon_button,
     vector_text_button, IconKind,
 };
 use eframe::egui::{self, Color32, RichText, Vec2};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -38,6 +40,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const MAX_DECODED_CACHE: usize = 4;
+const MAX_TTS_CACHE: usize = 64;
+const TTS_PLAY_WAIT_FAILSAFE_MS: u64 = 750;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DecodePurpose {
@@ -60,6 +64,19 @@ struct DecodeResponse {
     result: Result<Arc<DecodedTrack>, String>,
 }
 
+struct PendingTtsPlay {
+    entry_id: u64,
+    tts_key: String,
+    track: Arc<DecodedTrack>,
+    trim_r_linear: f32,
+    requested_at: Instant,
+}
+
+struct PendingSegueGap {
+    entry_id: u64,
+    fire_at: Instant,
+}
+
 struct LiveAudioApp {
     _single_instance_guard: SingleInstanceGuard,
     ipc_rx: Receiver<IpcEvent>,
@@ -71,6 +88,9 @@ struct LiveAudioApp {
     engine_status_msg: String,
     show_soundcheck_panel: bool,
     stage_locked: bool,
+    trim_trailing_silence: bool,
+    tts_preroll_enabled: bool,
+    inter_song_gap_sec: f32,
 
     queue: ShowQueue,
     setlist_search: String,
@@ -84,6 +104,13 @@ struct LiveAudioApp {
 
     decode_tx: Sender<DecodeRequest>,
     decode_rx: Receiver<DecodeResponse>,
+    tts_tx: Sender<TtsRequest>,
+    tts_rx: Receiver<TtsResponse>,
+    tts_cache: HashMap<(String, u32), Arc<Vec<f32>>>,
+    tts_cache_order: VecDeque<(String, u32)>,
+    tts_in_flight: HashSet<(String, u32)>,
+    pending_tts_play: Option<PendingTtsPlay>,
+    pending_segue_gap: Option<PendingSegueGap>,
     last_error: Option<String>,
 
     gain_l_db: f32,
@@ -119,6 +146,7 @@ impl LiveAudioApp {
 
         let (decode_tx, worker_rx) = mpsc::channel::<DecodeRequest>();
         let (worker_tx, decode_rx) = mpsc::channel::<DecodeResponse>();
+        let (tts_tx, tts_rx) = spawn_tts_worker();
 
         thread::Builder::new()
             .name("liveaudio-decoder-worker".to_string())
@@ -152,6 +180,9 @@ impl LiveAudioApp {
             engine_status_msg: String::new(),
             show_soundcheck_panel: saved_cfg.show_soundcheck_panel,
             stage_locked: false,
+            trim_trailing_silence: saved_cfg.trim_trailing_silence,
+            tts_preroll_enabled: saved_cfg.tts_preroll_enabled,
+            inter_song_gap_sec: saved_cfg.inter_song_gap_sec.clamp(0.0, 30.0),
             queue,
             setlist_search: String::new(),
             focus_search_requested: false,
@@ -163,6 +194,13 @@ impl LiveAudioApp {
             scrub_preview: None,
             decode_tx,
             decode_rx,
+            tts_tx,
+            tts_rx,
+            tts_cache: HashMap::new(),
+            tts_cache_order: VecDeque::new(),
+            tts_in_flight: HashSet::new(),
+            pending_tts_play: None,
+            pending_segue_gap: None,
             last_error: None,
             gain_l_db: saved_cfg.gain_l_db,
             gain_r_db: saved_cfg.gain_r_db,
@@ -173,6 +211,15 @@ impl LiveAudioApp {
         };
 
         app.restart_engine();
+
+        // Silently warm up WinRT TTS off the UI thread if enabled so the 1st song hits ~45 ms instead of ~800 ms cold-start.
+        if app.tts_preroll_enabled {
+            let _ = app.tts_tx.send(TtsRequest {
+                cache_key: String::new(),
+                speech_text: String::new(),
+                target_sample_rate: app.current_sample_rate(),
+            });
+        }
 
         // If launched with files from Explorer ("Open with"), handle them immediately;
         // otherwise, restore the last saved setlist in STOPPED state if present.
@@ -198,6 +245,9 @@ impl LiveAudioApp {
             default_end_behavior: self.queue.default_end_behavior,
             show_soundcheck_panel: self.show_soundcheck_panel,
             last_setlist_path: self.last_setlist_path.clone(),
+            trim_trailing_silence: self.trim_trailing_silence,
+            tts_preroll_enabled: self.tts_preroll_enabled,
+            inter_song_gap_sec: self.inter_song_gap_sec.clamp(0.0, 30.0),
         }
         .save();
     }
@@ -227,6 +277,9 @@ impl LiveAudioApp {
                 eng.send(AudioCommand::SetGainR(db_to_linear(self.gain_r_db)));
                 eng.send(AudioCommand::SetMuteL(self.mute_l));
                 eng.send(AudioCommand::SetMuteR(self.mute_r));
+                eng.send(AudioCommand::SetTrimTrailingSilence(
+                    self.trim_trailing_silence,
+                ));
                 self.last_finished_seq = eng.telemetry().track_finished_seq;
 
                 let info = &eng.stream_info;
@@ -244,7 +297,12 @@ impl LiveAudioApp {
                 if new_sr != prev_sr {
                     self.decoded_cache.clear();
                     self.cache_order.clear();
+                    self.tts_cache.clear();
+                    self.tts_cache_order.clear();
+                    self.tts_in_flight.clear();
+                    self.pending_tts_play = None;
                 }
+                self.pending_segue_gap = None;
 
                 if let Some(cur_idx) = self.queue.current_index {
                     self.execute_queue_action(QueueAction::LoadArmed(cur_idx));
@@ -303,11 +361,13 @@ impl LiveAudioApp {
         match action {
             QueueAction::None => {}
             QueueAction::LoadAndPlay(idx) => {
+                self.pending_segue_gap = None;
                 self.scrub_preview = None;
                 self.dispatch_entry_load(idx, DecodePurpose::PlayNow);
                 self.preload_upcoming_after(idx);
             }
             QueueAction::LoadArmed(idx) => {
+                self.pending_segue_gap = None;
                 self.scrub_preview = None;
                 self.dispatch_entry_load(idx, DecodePurpose::ArmOnly);
                 self.preload_upcoming_after(idx);
@@ -318,10 +378,230 @@ impl LiveAudioApp {
         }
     }
 
+    fn poll_segue_gap(&mut self, is_playing: bool) {
+        let Some(gap) = self.pending_segue_gap.as_ref() else {
+            return;
+        };
+        if is_playing {
+            self.pending_segue_gap = None;
+            return;
+        }
+        if self.queue.hold_auto_advance {
+            // Operator activated ESPERAR during the inter-song gap: hold on armed next track.
+            self.pending_segue_gap = None;
+            self.queue.waiting_for_resume = true;
+            return;
+        }
+        let still_current_idx = self
+            .queue
+            .current_index
+            .filter(|&i| self.queue.entries.get(i).is_some_and(|e| e.id == gap.entry_id));
+        let Some(cur_idx) = still_current_idx else {
+            self.pending_segue_gap = None;
+            return;
+        };
+        if Instant::now() >= gap.fire_at {
+            self.pending_segue_gap = None;
+            self.execute_queue_action(QueueAction::LoadAndPlay(cur_idx));
+        }
+    }
+
     fn preload_upcoming_after(&mut self, idx: usize) {
         let next_idx = idx + 1;
         if next_idx < self.queue.entries.len() {
             self.dispatch_entry_load(next_idx, DecodePurpose::PreloadOnly);
+        }
+    }
+
+    fn request_tts_for_title(&mut self, title: &str) -> Option<String> {
+        if !self.tts_preroll_enabled {
+            return None;
+        }
+        let speech = clean_title_for_speech(title);
+        if speech.is_empty() {
+            return None;
+        }
+        let sr = self.current_sample_rate();
+        let key = (speech.clone(), sr);
+        if !self.tts_cache.contains_key(&key) && !self.tts_in_flight.contains(&key) {
+            self.tts_in_flight.insert(key);
+            let _ = self.tts_tx.send(TtsRequest {
+                cache_key: speech.clone(),
+                speech_text: speech.clone(),
+                target_sample_rate: sr,
+            });
+        }
+        Some(speech)
+    }
+
+    fn cached_preroll_for_title(&self, title: &str) -> Option<Arc<Vec<f32>>> {
+        if !self.tts_preroll_enabled {
+            return None;
+        }
+        let speech = clean_title_for_speech(title);
+        if speech.is_empty() {
+            return None;
+        }
+        self.tts_cache
+            .get(&(speech, self.current_sample_rate()))
+            .cloned()
+    }
+
+    fn store_tts_in_cache(&mut self, key: (String, u32), buf: Arc<Vec<f32>>) {
+        if !self.tts_cache.contains_key(&key) {
+            self.tts_cache_order.push_back(key.clone());
+        }
+        self.tts_cache.insert(key, buf);
+        while self.tts_cache.len() > MAX_TTS_CACHE {
+            if let Some(oldest) = self.tts_cache_order.pop_front() {
+                self.tts_cache.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn fire_load_and_play_or_wait_tts(
+        &mut self,
+        entry_id: u64,
+        title: &str,
+        track: Arc<DecodedTrack>,
+        trim_r_linear: f32,
+    ) {
+        self.pending_tts_play = None;
+        self.test_tone = TestToneChannel::Off;
+
+        if !self.tts_preroll_enabled {
+            if let Some(eng) = &mut self.engine {
+                eng.send(AudioCommand::LoadAndPlay {
+                    track,
+                    trim_r_linear,
+                    preroll_l: None,
+                });
+            }
+            return;
+        }
+
+        if let Some(pre) = self.cached_preroll_for_title(title) {
+            if let Some(eng) = &mut self.engine {
+                eng.send(AudioCommand::LoadAndPlay {
+                    track,
+                    trim_r_linear,
+                    preroll_l: Some(pre),
+                });
+            }
+            return;
+        }
+
+        if let Some(tts_key) = self.request_tts_for_title(title) {
+            self.pending_tts_play = Some(PendingTtsPlay {
+                entry_id,
+                tts_key,
+                track,
+                trim_r_linear,
+                requested_at: Instant::now(),
+            });
+        } else if let Some(eng) = &mut self.engine {
+            eng.send(AudioCommand::LoadAndPlay {
+                track,
+                trim_r_linear,
+                preroll_l: None,
+            });
+        }
+    }
+
+    fn preload_tts_for_active_and_next(&mut self) {
+        if !self.tts_preroll_enabled {
+            return;
+        }
+        if let Some(cur_title) = self.queue.current_entry().map(|e| e.title.clone()) {
+            let _ = self.request_tts_for_title(&cur_title);
+        }
+        if let Some(next_title) = self.queue.next_entry().map(|e| e.title.clone()) {
+            let _ = self.request_tts_for_title(&next_title);
+        }
+    }
+
+    fn poll_tts(&mut self) {
+        let cur_sr = self.current_sample_rate();
+        while let Ok(resp) = self.tts_rx.try_recv() {
+            let key = (resp.cache_key.clone(), resp.target_sample_rate);
+            self.tts_in_flight.remove(&key);
+
+            match resp.result {
+                Ok(buf) => {
+                    self.store_tts_in_cache(key, Arc::clone(&buf));
+
+                    let should_fire = self.pending_tts_play.as_ref().is_some_and(|p| {
+                        p.tts_key == resp.cache_key && resp.target_sample_rate == cur_sr
+                    });
+                    if should_fire {
+                        if let Some(pending) = self.pending_tts_play.take() {
+                            let still_current = self
+                                .queue
+                                .current_entry()
+                                .is_some_and(|e| e.id == pending.entry_id);
+                            if still_current {
+                                if let Some(eng) = &mut self.engine {
+                                    eng.send(AudioCommand::LoadAndPlay {
+                                        track: pending.track,
+                                        trim_r_linear: pending.trim_r_linear,
+                                        preroll_l: Some(buf),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Fail-safe: if TTS fails (e.g. stripped OS without voices), play immediately without preroll.
+                    let should_fallback = self
+                        .pending_tts_play
+                        .as_ref()
+                        .is_some_and(|p| p.tts_key == resp.cache_key);
+                    if should_fallback {
+                        if let Some(pending) = self.pending_tts_play.take() {
+                            let still_current = self
+                                .queue
+                                .current_entry()
+                                .is_some_and(|e| e.id == pending.entry_id);
+                            if still_current {
+                                if let Some(eng) = &mut self.engine {
+                                    eng.send(AudioCommand::LoadAndPlay {
+                                        track: pending.track,
+                                        trim_r_linear: pending.trim_r_linear,
+                                        preroll_l: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Non-blocking fail-safe timeout: never delay a stage start longer than TTS_PLAY_WAIT_FAILSAFE_MS.
+        if self
+            .pending_tts_play
+            .as_ref()
+            .is_some_and(|p| p.requested_at.elapsed() >= Duration::from_millis(TTS_PLAY_WAIT_FAILSAFE_MS))
+        {
+            if let Some(pending) = self.pending_tts_play.take() {
+                let still_current = self
+                    .queue
+                    .current_entry()
+                    .is_some_and(|e| e.id == pending.entry_id);
+                if still_current {
+                    let preroll_l = self.tts_cache.get(&(pending.tts_key, cur_sr)).cloned();
+                    if let Some(eng) = &mut self.engine {
+                        eng.send(AudioCommand::LoadAndPlay {
+                            track: pending.track,
+                            trim_r_linear: pending.trim_r_linear,
+                            preroll_l,
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -331,7 +611,15 @@ impl LiveAudioApp {
         };
         let entry_id = entry.id;
         let path = entry.path.clone();
+        let title = entry.title.clone();
         let trim_r_linear = db_to_linear(entry.trim_r_db);
+
+        // Kick off TTS synthesis in parallel with audio decode/cache lookup so preroll is instant.
+        let _ = self.request_tts_for_title(&title);
+
+        if purpose != DecodePurpose::PreloadOnly {
+            self.pending_tts_play = None;
+        }
 
         // Fast path: already pre-decoded in RAM cache (< 1 ms instant trigger!).
         if let Some(cached) = self.decoded_cache.get(&path).cloned() {
@@ -341,19 +629,15 @@ impl LiveAudioApp {
             }
             match purpose {
                 DecodePurpose::PlayNow => {
-                    self.test_tone = TestToneChannel::Off;
-                    if let Some(eng) = &mut self.engine {
-                        eng.send(AudioCommand::LoadAndPlay {
-                            track: cached,
-                            trim_r_linear,
-                        });
-                    }
+                    self.fire_load_and_play_or_wait_tts(entry_id, &title, cached, trim_r_linear);
                 }
                 DecodePurpose::ArmOnly => {
+                    let preroll_l = self.cached_preroll_for_title(&title);
                     if let Some(eng) = &mut self.engine {
                         eng.send(AudioCommand::LoadActiveTrack {
                             track: cached,
                             trim_r_linear,
+                            preroll_l,
                         });
                     }
                 }
@@ -421,6 +705,8 @@ impl LiveAudioApp {
                     self.last_error = None;
                     let meta = track.metadata.clone();
                     let mut matched_trim_db = 0.0f32;
+                    let mut matched_title = meta.title.clone();
+                    let mut matched_entry_id = resp.entry_id;
                     let mut is_still_current = false;
 
                     for (i, entry) in self.queue.entries.iter_mut().enumerate() {
@@ -430,6 +716,8 @@ impl LiveAudioApp {
                             if self.queue.current_index == Some(i) {
                                 is_still_current = true;
                                 matched_trim_db = entry.trim_r_db;
+                                matched_title = entry.title.clone();
+                                matched_entry_id = entry.id;
                             }
                         }
                     }
@@ -440,19 +728,20 @@ impl LiveAudioApp {
                         let trim_r_linear = db_to_linear(matched_trim_db);
                         match resp.purpose {
                             DecodePurpose::PlayNow => {
-                                self.test_tone = TestToneChannel::Off;
-                                if let Some(eng) = &mut self.engine {
-                                    eng.send(AudioCommand::LoadAndPlay {
-                                        track,
-                                        trim_r_linear,
-                                    });
-                                }
+                                self.fire_load_and_play_or_wait_tts(
+                                    matched_entry_id,
+                                    &matched_title,
+                                    track,
+                                    trim_r_linear,
+                                );
                             }
                             DecodePurpose::ArmOnly => {
+                                let preroll_l = self.cached_preroll_for_title(&matched_title);
                                 if let Some(eng) = &mut self.engine {
                                     eng.send(AudioCommand::LoadActiveTrack {
                                         track,
                                         trim_r_linear,
+                                        preroll_l,
                                     });
                                 }
                             }
@@ -486,6 +775,7 @@ impl LiveAudioApp {
             return;
         }
         if state == TransportState::Stopped {
+            self.pending_segue_gap = None;
             self.queue.waiting_for_resume = false;
             if let Some(eng) = &mut self.engine {
                 // If user already scrubbed to a specific position on the armed track, play from there!
@@ -500,6 +790,7 @@ impl LiveAudioApp {
                 self.execute_queue_action(QueueAction::LoadAndPlay(cur_idx));
             }
         } else if let Some(eng) = &mut self.engine {
+            self.pending_tts_play = None;
             eng.send(AudioCommand::Stop);
         }
     }
@@ -541,6 +832,8 @@ impl LiveAudioApp {
         let is_playing = state != TransportState::Stopped;
 
         if panic {
+            self.pending_segue_gap = None;
+            self.pending_tts_play = None;
             self.test_tone = TestToneChannel::Off;
             if let Some(eng) = &mut self.engine {
                 eng.send(AudioCommand::PanicStop);
@@ -808,20 +1101,40 @@ impl LiveAudioApp {
 
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let status_badge = if self.queue.waiting_for_resume && !is_playing {
-                        ("⏸ AGUARDANDO FALA", Color32::from_rgb(245, 190, 55))
+                    let (badge_text, badge_color) = if self.queue.waiting_for_resume && !is_playing
+                    {
+                        ("⏸ AGUARDANDO FALA".to_string(), Color32::from_rgb(245, 190, 55))
+                    } else if !is_playing {
+                        if let Some(gap) = &self.pending_segue_gap {
+                            let rem = gap
+                                .fire_at
+                                .saturating_duration_since(Instant::now())
+                                .as_secs_f32();
+                            (
+                                format!("⏳ PRÓXIMA EM {:.1}s", rem),
+                                Color32::from_rgb(100, 200, 255),
+                            )
+                        } else {
+                            ("■ PARADO".to_string(), Color32::from_gray(165))
+                        }
                     } else {
                         match transport_state {
-                            TransportState::Playing => ("▶ TOCANDO", Color32::from_rgb(65, 220, 125)),
-                            TransportState::FadingOut => ("↘ FADE OUT", Color32::from_rgb(245, 165, 50)),
-                            TransportState::Stopped => ("■ PARADO", Color32::from_gray(165)),
+                            TransportState::Playing => {
+                                ("▶ TOCANDO".to_string(), Color32::from_rgb(65, 220, 125))
+                            }
+                            TransportState::FadingOut => {
+                                ("↘ FADE OUT".to_string(), Color32::from_rgb(245, 165, 50))
+                            }
+                            TransportState::Stopped => {
+                                ("■ PARADO".to_string(), Color32::from_gray(165))
+                            }
                         }
                     };
                     ui.label(
-                        RichText::new(status_badge.0)
+                        RichText::new(badge_text)
                             .strong()
                             .size(14.0)
-                            .color(status_badge.1),
+                            .color(badge_color),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let rem_color = if total > 0.0
@@ -939,7 +1252,7 @@ impl LiveAudioApp {
                     let w2 = cols[2].available_width();
                     if cols[2]
                         .add_enabled(
-                            is_playing,
+                            is_playing || self.pending_segue_gap.is_some(),
                             egui::Button::new(RichText::new("■ STOP").strong().size(17.0))
                                 .min_size(Vec2::new(w2, 52.0))
                                 .fill(Color32::from_rgb(70, 76, 90)),
@@ -947,6 +1260,8 @@ impl LiveAudioApp {
                         .clicked()
                         && self.debounce_ok()
                     {
+                        self.pending_segue_gap = None;
+                        self.pending_tts_play = None;
                         if let Some(eng) = &mut self.engine {
                             eng.send(AudioCommand::Stop);
                         }
@@ -982,6 +1297,8 @@ impl LiveAudioApp {
                     .min_size(Vec2::new(w0, 54.0))
                     .fill(Color32::from_rgb(195, 35, 35));
                     if cols[0].add(panic_btn).clicked() {
+                        self.pending_segue_gap = None;
+                        self.pending_tts_play = None;
                         self.test_tone = TestToneChannel::Off;
                         if let Some(eng) = &mut self.engine {
                             eng.send(AudioCommand::PanicStop);
@@ -1233,7 +1550,7 @@ impl LiveAudioApp {
                 }
             });
 
-            // Global End-Behavior Toggle
+            // Global End-Behavior Toggle + Inter-Song Gap (Segue)
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Padrão ao fim:").size(12.5).color(Color32::from_gray(180)));
                 let prev_behavior = self.queue.default_end_behavior;
@@ -1250,6 +1567,59 @@ impl LiveAudioApp {
                 if self.queue.default_end_behavior != prev_behavior {
                     self.persist_config();
                 }
+
+                ui.separator();
+                ui.add_enabled_ui(!self.stage_locked, |ui| {
+                    let gap_resp = ui
+                        .add(
+                            egui::DragValue::new(&mut self.inter_song_gap_sec)
+                                .range(0.0..=30.0)
+                                .speed(0.1)
+                                .fixed_decimals(1)
+                                .prefix("Intervalo: ")
+                                .suffix(" s"),
+                        )
+                        .on_hover_text(
+                            "Tempo de pausa (em segundos) entre o fim de uma música e o início automático da próxima no modo Segue.",
+                        );
+                    if gap_resp.drag_stopped() || (gap_resp.changed() && !gap_resp.dragged()) {
+                        self.inter_song_gap_sec = self.inter_song_gap_sec.clamp(0.0, 30.0);
+                        self.persist_config();
+                    }
+                });
+            });
+
+            // Stage automation options (trailing silence trim on R/VS + L-only TTS preroll)
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(!self.stage_locked, |ui| {
+                    let prev_trim = self.trim_trailing_silence;
+                    ui.checkbox(&mut self.trim_trailing_silence, "Pular silêncio final (VS)")
+                        .on_hover_text(
+                            "Analisa o canal R (VS) do fim para o começo (-45 dBFS + margem de 400 ms) para pular longos silêncios ou clicks finais.",
+                        );
+                    if self.trim_trailing_silence != prev_trim {
+                        if let Some(eng) = &mut self.engine {
+                            eng.send(AudioCommand::SetTrimTrailingSilence(
+                                self.trim_trailing_silence,
+                            ));
+                        }
+                        self.persist_config();
+                    }
+
+                    let prev_tts = self.tts_preroll_enabled;
+                    ui.checkbox(&mut self.tts_preroll_enabled, "Anunciar nome no Click (1,5x)")
+                        .on_hover_text(
+                            "Pré-roll com voz sintetizada em memória e enviada exclusivamente ao canal L (Click). Zero vazamento no P.A.",
+                        );
+                    if self.tts_preroll_enabled != prev_tts {
+                        if !self.tts_preroll_enabled {
+                            self.pending_tts_play = None;
+                        } else {
+                            self.preload_tts_for_active_and_next();
+                        }
+                        self.persist_config();
+                    }
+                });
             });
 
             ui.label(
@@ -1541,7 +1911,20 @@ impl LiveAudioApp {
                                 // Second compact line: metadata badge + per-song VS (R) trim
                                 ui.horizontal(|ui| {
                                     if let Some(meta) = &entry.metadata {
-                                        let dur = format_mm_ss(meta.duration_sec);
+                                        let saved_sec =
+                                            (meta.duration_sec - meta.trimmed_duration_sec).max(0.0);
+                                        let dur = if self.trim_trailing_silence
+                                            && meta.trimmed_duration_sec > 0.0
+                                            && saved_sec >= 1.0
+                                        {
+                                            format!(
+                                                "{} (-{}s)",
+                                                format_mm_ss(meta.trimmed_duration_sec),
+                                                saved_sec.round() as u64
+                                            )
+                                        } else {
+                                            format_mm_ss(meta.duration_sec)
+                                        };
                                         let tag = if meta.is_mono_warning {
                                             format!("{dur} | MONO (só R)")
                                         } else if meta.is_lossy {
@@ -1649,6 +2032,7 @@ impl eframe::App for LiveAudioApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_ipc(ctx);
         self.poll_decoder();
+        self.poll_tts();
 
         // Keep 60 FPS meter & clock refresh while audio engine is alive.
         ctx.request_repaint_after(Duration::from_millis(16));
@@ -1661,19 +2045,36 @@ impl eframe::App for LiveAudioApp {
             }
         }
 
-        // Detect natural end-of-track event for StopAtEnd / Segue / ESPERAR Hold.
-        if let Some(s) = snap {
-            if s.track_finished_seq != self.last_finished_seq {
-                self.last_finished_seq = s.track_finished_seq;
-                let action = self.queue.on_track_finished();
-                self.execute_queue_action(action);
-            }
-        }
-
         let transport_state = snap
             .map(|s| s.transport_state)
             .unwrap_or(TransportState::Stopped);
         let is_playing = transport_state != TransportState::Stopped;
+        self.poll_segue_gap(is_playing);
+
+        // Detect natural end-of-track event for StopAtEnd / Segue / Inter-Song Gap / ESPERAR Hold.
+        if let Some(s) = snap {
+            if s.track_finished_seq != self.last_finished_seq {
+                self.last_finished_seq = s.track_finished_seq;
+                let action = self.queue.on_track_finished();
+                match action {
+                    QueueAction::LoadAndPlay(next_idx) if self.inter_song_gap_sec > 0.01 => {
+                        let entry_id = self.queue.entries.get(next_idx).map(|e| e.id);
+                        self.execute_queue_action(QueueAction::LoadArmed(next_idx));
+                        if let Some(eid) = entry_id {
+                            self.pending_segue_gap = Some(PendingSegueGap {
+                                entry_id: eid,
+                                fire_at: Instant::now()
+                                    + Duration::from_secs_f32(
+                                        self.inter_song_gap_sec.clamp(0.0, 30.0),
+                                    ),
+                            });
+                        }
+                    }
+                    other => self.execute_queue_action(other),
+                }
+            }
+        }
+
         self.handle_shortcuts(ctx, transport_state);
 
         // Drag & drop of 1 or more files anywhere on the window (RF-01 + RN-02).

@@ -18,6 +18,10 @@ symphonia = { version = "0.5", features = ["all-codecs", "all-formats"] }
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.17"
 windows = { version = "0.59", features = [
+    "Foundation_Collections",
+    "Media_Core",
+    "Media_SpeechSynthesis",
+    "Storage_Streams",
     "Win32_Foundation",
     "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
