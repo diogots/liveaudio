@@ -6,7 +6,7 @@
 
 ### Player Desktop Nativo em Rust para Disparo de VS em Show (`L = Click/Guia` | `R = VS Mono`)
 
-**Zero travamentos • Zero estalos • Zero vazamento de Click no PA • Executável único de 8,3 MB**
+**Zero travamentos • Zero estalos • Zero vazamento de Click no PA • Executável único de 8,4 MB**
 
 [![Release](https://img.shields.io/github/v/release/diogots/liveaudio?style=for-the-badge&color=22c55e&label=Download)](https://github.com/diogots/liveaudio/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows_10%2F11-x64_Standalone-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/diogots/liveaudio/releases/latest)
@@ -16,27 +16,89 @@
 
 <br/>
 
-[**⬇️ Baixar `liveaudio.exe` (v1.0.1 — 100% Portátil)**](https://github.com/diogots/liveaudio/releases/latest) • [**📖 Guia Rápido de Palco**](./docs/GUIA_DE_PALCO.md) • [**📋 Requisitos & Regras**](./docs/REQUISITOS.md) • [**💼 Licença Comercial**](./COMMERCIAL_LICENSE.md)
+[**⬇️ Baixar `liveaudio.exe` (v1.1.0 — 100% Portátil)**](https://github.com/diogots/liveaudio/releases/latest) • [**📖 Guia Rápido de Palco**](./docs/GUIA_DE_PALCO.md) • [**📋 Requisitos & Regras**](./docs/REQUISITOS.md) • [**💼 Licença Comercial**](./COMMERCIAL_LICENSE.md)
 
 </div>
 
 ---
 
-## ⚡ Por que o LiveAudio existe?
+## 🎤 Os Perrengues Reais do Show ao Vivo — e Como o LiveAudio Resolve Cada Um
 
-No palco, usar um player comum (VLC, Windows Media Player) ou abrir uma DAW pesada só para disparar **VS (Virtual Sound)** em estéreo dividido (**L = Click/Guia**, **R = VS**) é pedir para passar sufoco: um clique acidental corta a música no meio, o mixer do Windows vaza click pro PA, ou um pico de CPU gera um estalo no sistema de som.
+Quem toca ao vivo usando **VS (Virtual Sound)** em estéreo dividido (**L = Click/Guia no fone**, **R = VS mono no PA**) sabe que o problema quase nunca é "tocar um MP3": o problema são os **imprevistos de palco** que transformam um player comum (VLC, Windows Media Player) ou uma DAW pesada em uma armadilha.
 
-O **LiveAudio** foi construído do zero em **Rust nativo** com uma única obsessão: **confiabilidade absoluta de palco**.
+Cada funcionalidade do **LiveAudio** nasceu diretamente de um problema chato que acontece na hora do show:
 
-| Critério de Palco | Players Comuns | DAWs Completas | **🎚️ LiveAudio v1.0** |
+---
+
+### 1. 🔇 *"A música acabou no PA, mas o arquivo tem 15 segundos de silêncio ou click sobrando..."*
+- **O perrengue**: Muitos playbacks e VS vêm com longas sobras de silêncio — ou compassos extras só com click — no final do arquivo. No modo automático, a banda fica parada no palco olhando um para o outro esperando a faixa terminar de verdade para a próxima entrar.
+- **Como o LiveAudio resolve → `Pular silêncio final (VS)`**: Ao decodificar cada faixa em background, o motor varre **exclusivamente o canal R (VS)** do fim para o começo em janelas RMS de `50 ms` (`-45 dBFS`) e adiciona uma **margem de segurança de `400 ms`** para nunca cortar a cauda de um prato ou reverb. Assim que o VS termina, ele faz fade-out sem estalo e já avança para a próxima música (e se o arquivo for só click sem VS no R, um *fail-safe* preserva a duração inteira).
+
+### 2. 🗣️ *"Qual é a próxima música que vai disparar agora?!"*
+- **O perrengue**: Em shows corridos ou com setlist alterado na hora, o baterista ou a banda entra no susto sem lembrar qual música vai começar — especialmente quando o VS já entra direto na contagem `"1, 2, 3, 4"`.
+- **Como o LiveAudio resolve → `Anunciar nome no Click (1,5x)` (Pré-roll isolado no canal L)**: Antes de tocar o frame `0` da música, o LiveAudio anuncia o nome da faixa em velocidade `1,5x` **exclusivamente no canal L (Click)** enquanto mantém o canal R (PA) em silêncio absoluto (`0.0`).
+  - **Leitura inteligente de título**: ignora números de faixa (`01 - `) e corta na primeira **vírgula `,`** ou **traço `-`** (ex.: `Parece Castigo - João Bosco e Vinicius (Playback)...` vira apenas **`Parece Castigo`**; `Peão todo tatuado, Playback original...` vira **`Peão todo tatuado`**).
+  - **100% offline e zero vazamento**: sintetizado em memória usando as vozes nativas do Windows (WinRT OneCore, sem tocar no mixer do Windows e sem conflito com *WASAPI Exclusive*).
+
+### 3. ⏱️ *"As músicas emendadas entram coladas demais — sem nem 2 segundos para a banda respirar..."*
+- **O perrengue**: No modo contínuo (*Segue*), terminar uma música e disparar a próxima no milissegundo seguinte nem sempre dá tempo de trocar de instrumento, virar a folha ou deixar a plateia aplaudir.
+- **Como o LiveAudio resolve → `Intervalo` configurável (`0.0` a `30.0 s`)**: Defina o tempo exato de respiro entre as músicas. Ao fim da faixa atual, o LiveAudio já **arma e pré-carrega** a próxima música em RAM e exibe a contagem regressiva ao vivo (**`⏳ PRÓXIMA EM 2.4s`**). Precisou disparar antes? Um toque em `▶ PLAY` pula o resto do intervalo na hora.
+
+### 4. 🎙️ *"O cantor resolveu conversar com a plateia no meio de uma sequência automática..."*
+- **O perrengue**: O show está no modo *Auto-Próxima (Segue)* e, no final da música, o vocalista começa a falar com o público. Se ninguém correr para parar o player, a próxima música atropela a fala dele.
+- **Como o LiveAudio resolve → Botão `⏸ ESPERAR / ▶ RETOMAR [H]`**: Um único toque em **ESPERAR** (mesmo no meio da música ou durante o intervalo) segura o disparo automático ao fim da faixa atual sem cortar nada. Quando o cantor terminar de falar, outro toque em **RETOMAR** dispara a próxima imediatamente e retoma a sequência automática.
+
+### 5. 💥 *"Alguém clicou na próxima música (ou abriu um arquivo no Explorer) — e cortou o show no meio!"*
+- **O perrengue**: No player comum, dar um clique na música seguinte para deixá-la pronta corta instantaneamente a música que está tocando no PA — ou pior, abre uma segunda janela tocando duas músicas juntas!
+- **Como o LiveAudio resolve → Regra de Fila Segura (RN-02) + Instância Única (Singleton)**:
+  - **Se estiver parado**: clicar em uma música (na lista ou no Windows Explorer via *Abrir com*) já inicia a reprodução imediatamente com fade-in suave.
+  - **Se já houver música tocando**: **jamais interrompe a execução atual** — insere a faixa clicada logo abaixo como **`PRÓXIMA`** e já pré-decodifica tudo em RAM em background para disparo instantâneo.
+
+### 6. 🔎 *"Pediram uma música fora da ordem num repertório gigante..."*
+- **O perrengue**: Rolar uma lista de 60–100 músicas procurando um nome com acento enquanto a banda espera.
+- **Como o LiveAudio resolve → Busca Rápida no Setlist (`Ctrl + F`)**: Filtro instantâneo sem distinção de acentos ou maiúsculas (`coracao` encontra `Coração Partido`), pesquisando tanto no título quanto no nome do arquivo — `Esc` limpa a busca na hora.
+
+### 7. 🔌 *"O Click vazou pro PA — ou o técnico inverteu L e R na passagem de som!"*
+- **O perrengue**: O mixer do Windows aplica "melhorias de áudio", equalização espacial ou soma canais, fazendo o click vazar na mesa de som; ou na correria do soundcheck ninguém sabe qual cabo da placa é o Fone e qual é o VS.
+- **Como o LiveAudio resolve → `WASAPI Exclusive` + Botões `TESTAR L (CLICK)` / `TESTAR R (VS)`**:
+  - Passa por fora do mixer do Windows com **crosstalk digital rigorosamente `0.0` (`-∞ dBFS`)**.
+  - Na passagem de som (com o transporte parado), os botões de soundcheck disparam um tom limpo de `1 kHz` isoladamente no canal L ou no canal R para conferir o cabeamento em 2 segundos — bloqueados automaticamente durante a execução.
+
+### 8. 🚨 *"Deu um imprevisto no palco (corda estourou, entrada errada) e precisa cortar o VS sem estalo no PA!"*
+- **O perrengue**: Apertar Stop seco em um player comum corta a onda de áudio no meio e dispara um estalo alto (*pop*) nos subwoofers do PA; ou uma faixa mais alta distorce a entrada da mesa.
+- **Como o LiveAudio resolve → `⚠ PANIC STOP [Esc / F12]` + Rampas *Click-Free* + Limiter de PA**:
+  - **Panic Stop** executa um fade-out cosseno ultra-suave de `350 ms`.
+  - Todas as transições (`Play`, `Stop`, `Mute L/R` e `Seek` arrastável na barra de progresso) usam rampas suaves sem descontinuidade.
+  - O canal **R (VS)** passa por um **Limiter de Segurança em `-1,0 dBFS`** (sem jamais comprimir ou alterar o canal L do Click).
+
+### 9. 🗂️ *"O repertório está misturado entre `.wma`, `.mp3`, `.wav` 44.1 kHz e `.flac` — com volumes diferentes!"*
+- **O perrengue**: DAWs não abrem `.wma`, arquivos de origens diferentes vêm em taxas de amostragem misturadas (`44.1 kHz` vs `48 kHz`) e uma música entra muito mais alta ou mais baixa que a outra.
+- **Como o LiveAudio resolve → Decoder Nativo Multi-Formato + Trim VS por Música**:
+  - Abre `.wav`, `.flac`, `.mp3`, `.m4a`, `.ogg` (`symphonia`) e **`.wma` nativamente** (Windows Media Foundation), convertendo automaticamente em background (`rubato`) para a taxa nativa da placa (`48 kHz`).
+  - Permite ajustar **Trim VS (`-12` a `+6 dB`)** e modo **Pausar / Auto-Próxima** individualmente por música, salvando tudo em setlists `.json` com escrita atômica.
+
+### 10. 💻 *"A tela do notebook apagou no meio do show — ou o PC principal falhou na hora H!"*
+- **O perrengue**: Economia de energia suspende o notebook no palco, alguém esbarra na tela touch durante a música, ou você precisa rodar o show num notebook reserva recém-formatado sem tempo para instalar programas.
+- **Como o LiveAudio resolve → Anti-Suspensão + Trava de Palco + `.exe` 100% Portátil**:
+  - Bloqueia automaticamente suspensão e desligamento de tela enquanto aberto (`SetThreadExecutionState`).
+  - **Travar Palco (*Stage Lock*)** bloqueia alterações de dispositivo, reordenação e configurações contra toques acidentais.
+  - Compilado com **`+crt-static`** em **1 único `liveaudio.exe` de `8,4 MB`**: jogue num pendrive e rode em qualquer Windows 10/11 (64-bit) sem instalador, sem DLLs extras e sem internet.
+
+---
+
+## ⚡ Comparativo Rápido
+
+| Critério de Palco | Players Comuns | DAWs Completas | **🎚️ LiveAudio v1.1** |
 | :--- | :---: | :---: | :---: |
 | **Isolamento L/R via WASAPI Exclusive** | ❌ Mixer Windows | ⚠️ Config complexa | ✅ **Nativo + Botões Testar L / R** |
+| **Pular silêncio / click sobrando no fim (VS)** | ❌ | ⚠️ Edição manual | ✅ **Detecção automática no R (`-45 dBFS` + `400 ms`)** |
+| **Anunciar nome da música no Click (1,5x)** | ❌ | ⚠️ Gravar áudio à mão | ✅ **Pré-roll offline em memória (só no L)** |
+| **Intervalo em segundos entre músicas (Segue)** | ❌ | ⚠️ Manual na timeline | ✅ **Configurável (`0.0–30.0 s`) com contagem** |
 | **Clicar em outra música durante o show** | ❌ Corta a música atual! | ⚠️ Complexo | ✅ **Enfileira como PRÓXIMA sem corte** |
 | **Segurar fila pro cantor falar** | ❌ | ❌ Manual | ✅ **Botão `ESPERAR / ▶ RETOMAR` (1 toque)** |
 | **Formatos `WMA`, `MP3`, `WAV`, `FLAC`, `M4A`** | ✅ | ⚠️ Sem WMA nativo | ✅ **Todos nativos (incl. WMA via Media Foundation)** |
-| **Proteção de PA contra clipping** | ❌ | ⚠️ Plugin manual | ✅ **Limiter `-1 dBFS` exclusivo no Canal R (VS)** |
-| **Peso / Instalação no PC de palco** | Instalador + DLLs | Gigabytes + Licença | ✅ **1 único `.exe` portátil de 8,3 MB** |
-| **Uso de CPU Real-Time (48 kHz / 256 frames)** | Instável | Alto | ✅ **`~1,6%` RT CPU • `0 XRUNs`** |
+| **Peso / Instalação no PC de palco** | Instalador + DLLs | Gigabytes + Licença | ✅ **1 único `.exe` portátil de 8,4 MB** |
+| **Uso de CPU Real-Time (48 kHz / 256 frames)** | Instável | Alto | ✅ **`< 1%` RT CPU • `0 XRUNs`** |
 
 ---
 
@@ -44,43 +106,24 @@ O **LiveAudio** foi construído do zero em **Rust nativo** com uma única obsess
 
 ```mermaid
 flowchart LR
-    A["🎵 VS Estéreo Splitado\nWAV • FLAC • MP3 • WMA • M4A"] --> B["⚙️ Decoder Background\nsymphonia + Media Foundation\n+ Resampler rubato (48 kHz)"]
+    A["🎵 VS Estéreo Splitado\nWAV • FLAC • MP3 • WMA • M4A"] --> B["⚙️ Decoder Background\nsymphonia + Media Foundation\nResampler rubato (48 kHz)\nDetecção de Silêncio Final (só R)"]
+    T["🗣️ Worker TTS Offline\nWinRT OneCore (1,5x em memória)\nCorte por ',' ou '-'"] -->|"Pré-roll exclusivo L"| C
     B --> C["🧠 Engine Hard-Real-Time Rust\nCallback Lock-Free (rtrb)\nRampas Cosseno Click-Free"]
-    C -->|"Canal L (0.0 crosstalk)"| D["🎧 Canal L — Click / Guia\nFone / IEM da Banda\n(Sem compressão)"]
-    C -->|"Canal R + Limiter -1.0 dBFS"| E["🔊 Canal R — VS Mono\nDirect Box → Mesa / PA (FOH)\n(Protegido contra clipping)"]
+    C -->|"Canal L (0.0 crosstalk)"| D["🎧 Canal L — Click / Guia + Voz\nFone / IEM da Banda\n(Sem compressão)"]
+    C -->|"Canal R + Limiter -1.0 dBFS"| E["🔊 Canal R — VS Mono\nDirect Box → Mesa / PA (FOH)\n(Zero vazamento de Click/Voz)"]
 ```
 
-- **Zero alocações de memória, zero mutexes e zero leitura de disco** dentro da thread de áudio.
-- **Prioridade Windows MMCSS (`"Pro Audio"`)** e bloqueio automático de suspensão/tela (`SetThreadExecutionState`).
+- **Zero alocações de memória, zero mutexes e zero I/O de disco** dentro da thread de áudio real-time (`liveaudio-wasapi-rt`).
+- **Prioridade Windows MMCSS (`"Pro Audio"`)** e reciclagem de buffers *off-thread* via ring buffers lock-free (`rtrb`).
 - **Crosstalk digital rigorosamente `0.0` (`-∞ dBFS`)** validado por testes automatizados.
-
----
-
-## 🚀 Principais Recursos
-
-### 🎵 Operação Inteligente de Palco (Regra RN-02)
-- **Padrão Singleton + Explorer (`Abrir com`)**: dê duplo clique em qualquer música no Windows Explorer — o LiveAudio **nunca abre uma segunda janela**:
-  - **Se estiver parado**: adiciona à lista e **já inicia tocando imediatamente** com fade-in suave.
-  - **Se já houver música tocando**: **nunca interrompe** a execução atual — coloca a faixa na fila como **`PRÓXIMA`** e já pré-decodifica em RAM em background.
-- **Botão `⏸ ESPERAR / ▶ RETOMAR [H]`**: o cantor resolveu falar com a plateia durante uma sequência em modo *Auto-Próxima (Segue)*? Um toque em **ESPERAR** segura o disparo ao fim da música atual; outro toque em **RETOMAR** dispara a próxima na hora e volta para a sequência automática!
-- **Cursor de Progresso Arrastável (*Click-Free Seek*)**: avance ou volte em qualquer ponto da música com o mouse ou dedo sem estalo no PA.
-- **Panic Stop (`Esc` / `F12`)**: fade-out de emergência ultra-suave (`350 ms`) para cortar o VS com elegância em qualquer imprevisto.
-
-### 🎚️ Interface 50/50 Otimizada para Touchscreen
-- **Metade Esquerda (Execução)**: Saída WASAPI (`Exclusive`/`Shared`), botões de soundcheck **`TESTAR L (CLICK)`** e **`TESTAR R (VS)`**, telemetria RT ao vivo (`CPU %`, `XRUN`), **Trava de Palco (*Stage Lock*)**, display gigante de música atual/próxima, transporte touchscreen e Mixer L/R com medidores VU e LED de Clip.
-- **Metade Direita (Lista de Execução / Setlist)**: botões com ícones vetoriais nítidos (`+`, Abrir, Salvar, `↑`, `↓`, `✕`), modo **Pausar ao Fim** vs **Auto-Próxima** global e **individual por música**, ajuste de trim VS (`-12` a `+6 dB`) por faixa e salvamento atômico em `.json`.
-- **Memória de Sessão**: salva automaticamente sua placa de som, modo WASAPI, volumes L/R e último setlist em `%LOCALAPPDATA%\LiveAudio\config.json`.
-
-### 📦 100% Portátil — Zero Dependências
-Compilado com **`+crt-static`** (sem nem exigir `VCRUNTIME140.dll`). Copie somente o **`liveaudio.exe`** num pendrive e execute em qualquer Windows 10 ou 11 (64-bit), mesmo recém-formatado.
 
 ---
 
 ## ⬇️ Download e Uso Rápido
 
-1. Baixe **`liveaudio.exe`** na página de [**Releases (v1.0.1)**](https://github.com/diogots/liveaudio/releases/latest).
+1. Baixe **`liveaudio.exe`** na página de [**Releases (v1.1.0)**](https://github.com/diogots/liveaudio/releases/latest).
 2. Execute o `liveaudio.exe` *(na 1ª vez em outro PC, se o Windows SmartScreen aparecer, clique em **Mais informações → Executar assim mesmo**)*.
-3. Selecione sua placa em **WASAPI Exclusive**, confira o cabeamento com **`TESTAR L (CLICK)`** e **`TESTAR R (VS)`** e adicione suas músicas (`.wav`, `.flac`, `.mp3`, `.wma`, `.m4a`).
+3. Selecione sua placa em **WASAPI Exclusive**, confira o cabeamento com **`TESTAR L (CLICK)`** e **`TESTAR R (VS)`**, escolha suas opções de automação (*Pular silêncio final*, *Anunciar nome no Click*, *Intervalo*) e adicione suas músicas.
 
 👉 Veja o passo a passo completo de cabeamento, Direct Box e configuração do Windows em [**docs/GUIA_DE_PALCO.md**](./docs/GUIA_DE_PALCO.md).
 
@@ -91,7 +134,7 @@ Compilado com **`+crt-static`** (sem nem exigir `VCRUNTIME140.dll`). Copie somen
 | Tecla | Ação |
 | :---: | :--- |
 | **`Espaço`** | **PLAY / STOP** (com rampa suave *click-free* e debounce anti-duplo disparo) |
-| **`Esc`** / **`F12`** | **PANIC STOP** (fade-out suave de emergência `350 ms`) |
+| **`Esc`** / **`F12`** | **PANIC STOP** (fade-out suave de emergência `350 ms` / cancela contagem) |
 | **`H`** / **`P`** | **ESPERAR / ▶ RETOMAR** (segura/retoma disparo automático entre músicas) |
 | **`→`** / **`↓`** | Próxima música |
 | **`←`** / **`↑`** | Música anterior |
@@ -110,14 +153,14 @@ Pré-requisitos no Windows: **Rust (`rustup`)** + **Visual Studio 2022 C++ Build
 git clone https://github.com/diogots/liveaudio.git
 cd liveaudio
 
-# Rodar todos os 13 testes (inclui soak test de 30 min = 86,4M frames @ 48 kHz + decode WAV/MP3/WMA)
+# Rodar todos os 18 testes (inclui soak test de 30 min @ 48 kHz, decode WAV/MP3/WMA, silêncio R e TTS WinRT)
 cargo test --release
 
 # Gerar o executável único 100% standalone (target\release\liveaudio.exe)
 cargo build --release
 ```
 
-> **Benchmark automatizado (`cargo test --release`)**: 13/13 testes aprovados sem warnings — o *soak test* de **30 minutos contínuos de DSP a 48 kHz** executa em `~4,8 s` (**< 0,3% de carga RT**).
+> **Benchmarks automatizados (`cargo test --release`)**: **18/18 testes aprovados** sem warnings — varredura de 10 s de silêncio final em **`~1,2 ms`**, síntese TTS pt-BR em memória em **`~27 ms`** (`~180 KB`/faixa em RAM), e *soak test* de **30 minutos contínuos de DSP a 48 kHz** abaixo de **`< 0,3%` de carga RT**.
 
 ---
 
