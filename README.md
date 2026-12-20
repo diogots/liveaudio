@@ -16,7 +16,7 @@
 
 <br/>
 
-[**⬇️ Baixar `liveaudio.exe` (v1.1.0 — 100% Portátil)**](https://github.com/diogots/liveaudio/releases/latest) • [**📖 Guia Rápido de Palco**](./docs/GUIA_DE_PALCO.md) • [**📋 Requisitos & Regras**](./docs/REQUISITOS.md) • [**💼 Licença Comercial**](./COMMERCIAL_LICENSE.md)
+[**⬇️ Baixar `liveaudio.exe` (v1.1.1 — 100% Portátil)**](https://github.com/diogots/liveaudio/releases/latest) • [**📖 Guia Rápido de Palco**](./docs/GUIA_DE_PALCO.md) • [**📋 Requisitos & Regras**](./docs/REQUISITOS.md) • [**💼 Licença Comercial**](./COMMERCIAL_LICENSE.md)
 
 </div>
 
@@ -121,7 +121,7 @@ flowchart LR
 
 ## ⬇️ Download e Uso Rápido
 
-1. Baixe **`liveaudio.exe`** na página de [**Releases (v1.1.0)**](https://github.com/diogots/liveaudio/releases/latest).
+1. Baixe **`liveaudio.exe`** na página de [**Releases (v1.1.1)**](https://github.com/diogots/liveaudio/releases/latest).
 2. Execute o `liveaudio.exe` *(na 1ª vez em outro PC, se o Windows SmartScreen aparecer, clique em **Mais informações → Executar assim mesmo**)*.
 3. Selecione sua placa em **WASAPI Exclusive**, confira o cabeamento com **`TESTAR L (CLICK)`** e **`TESTAR R (VS)`**, escolha suas opções de automação (*Pular silêncio final*, *Anunciar nome no Click*, *Intervalo*) e adicione suas músicas.
 
@@ -129,18 +129,22 @@ flowchart LR
 
 ---
 
-## ⌨️ Atalhos de Teclado no Palco
+## ⌨️ Atalhos de Teclado no Palco (100% Sem Mouse)
 
 | Tecla | Ação |
 | :---: | :--- |
 | **`Espaço`** | **PLAY / STOP** (com rampa suave *click-free* e debounce anti-duplo disparo) |
 | **`Esc`** / **`F12`** | **PANIC STOP** (fade-out suave de emergência `350 ms` / cancela contagem) |
 | **`H`** / **`P`** | **ESPERAR / ▶ RETOMAR** (segura/retoma disparo automático entre músicas) |
-| **`→`** / **`↓`** | Próxima música |
-| **`←`** / **`↑`** | Música anterior |
+| **`↑`** / **`↓`** | **Deslizar pela playlist** (navega e rola o setlist sem interromper a música atual) |
+| **`PageUp`** / **`PageDown`** | **Deslizar rápido** pela playlist (5 músicas por vez) |
+| **`End`** | **Ir para a última música** da playlist (destaca e rola até o fim) |
+| **`Home`** | **Voltar para a música em execução** no topo da lista *(2º toque vai à 1ª faixa)* |
+| **`Enter`** | **Acionar música destacada**: toca imediatamente (se parado) ou coloca como `PRÓXIMA` (se tocando) |
+| **`→`** / **`←`** | **Próxima / Anterior** no transporte (avança/volta e mantém a ativa no topo) |
 | **`M`** | Mute / Unmute **Canal L (Click)** |
 | **`Shift + M`** | Mute / Unmute **Canal R (VS)** |
-| **`Ctrl + F`** | **Buscar música** no setlist (sem distinção de acentos; `Esc` limpa a busca) |
+| **`Ctrl + F`** | **Buscar música** no setlist (`↑`/`↓` + `Enter` seleciona direto; `Esc` limpa e volta à ativa) |
 
 ---
 

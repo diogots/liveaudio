@@ -77,6 +77,16 @@ struct PendingSegueGap {
     fire_at: Instant,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetlistScrollRequest {
+    /// Pin row to the TOP of the setlist viewport (e.g. when active song advances).
+    PinTop(usize),
+    /// Scroll minimally so the keyboard-highlighted row stays comfortably visible.
+    Reveal(usize),
+    /// Scroll to the bottom of the playlist to show the last song (End shortcut).
+    PinBottom(usize),
+}
+
 struct LiveAudioApp {
     _single_instance_guard: SingleInstanceGuard,
     ipc_rx: Receiver<IpcEvent>,
@@ -95,6 +105,9 @@ struct LiveAudioApp {
     queue: ShowQueue,
     setlist_search: String,
     focus_search_requested: bool,
+    selected_list_index: Option<usize>,
+    scroll_request: Option<SetlistScrollRequest>,
+    last_tracked_current_id: Option<u64>,
     last_setlist_path: Option<PathBuf>,
     decoded_cache: HashMap<PathBuf, Arc<DecodedTrack>>,
     cache_order: VecDeque<PathBuf>,
@@ -186,6 +199,9 @@ impl LiveAudioApp {
             queue,
             setlist_search: String::new(),
             focus_search_requested: false,
+            selected_list_index: None,
+            scroll_request: None,
+            last_tracked_current_id: None,
             last_setlist_path: saved_cfg.last_setlist_path,
             decoded_cache: HashMap::new(),
             cache_order: VecDeque::new(),
@@ -804,6 +820,10 @@ impl LiveAudioApp {
         let mut toggle_hold = false;
         let mut next = false;
         let mut prev = false;
+        let mut nav_delta: isize = 0;
+        let mut nav_end = false;
+        let mut nav_home = false;
+        let mut nav_enter = false;
         let mut toggle_mute_l = false;
         let mut toggle_mute_r = false;
 
@@ -816,10 +836,24 @@ impl LiveAudioApp {
                 play_stop = true;
             } else if i.key_pressed(egui::Key::H) || i.key_pressed(egui::Key::P) {
                 toggle_hold = true;
-            } else if i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::ArrowDown) {
+            } else if i.key_pressed(egui::Key::ArrowRight) {
                 next = true;
-            } else if i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::ArrowUp) {
+            } else if i.key_pressed(egui::Key::ArrowLeft) {
                 prev = true;
+            } else if i.key_pressed(egui::Key::ArrowDown) {
+                nav_delta = 1;
+            } else if i.key_pressed(egui::Key::ArrowUp) {
+                nav_delta = -1;
+            } else if i.key_pressed(egui::Key::PageDown) {
+                nav_delta = 5;
+            } else if i.key_pressed(egui::Key::PageUp) {
+                nav_delta = -5;
+            } else if i.key_pressed(egui::Key::End) {
+                nav_end = true;
+            } else if i.key_pressed(egui::Key::Home) {
+                nav_home = true;
+            } else if i.key_pressed(egui::Key::Enter) {
+                nav_enter = true;
             } else if i.key_pressed(egui::Key::M) {
                 if i.modifiers.shift {
                     toggle_mute_r = true;
@@ -844,11 +878,50 @@ impl LiveAudioApp {
         } else if play_stop {
             self.trigger_play_or_stop(state);
         } else if next && self.debounce_ok() {
+            self.selected_list_index = None;
             let action = self.queue.step_next(is_playing);
             self.execute_queue_action(action);
         } else if prev && self.debounce_ok() {
+            self.selected_list_index = None;
             let action = self.queue.step_prev(is_playing);
             self.execute_queue_action(action);
+        } else if nav_delta != 0 {
+            if let Some(target) =
+                self.queue
+                    .step_visible(self.selected_list_index, &self.setlist_search, nav_delta)
+            {
+                self.selected_list_index = Some(target);
+                self.scroll_request = Some(SetlistScrollRequest::Reveal(target));
+            }
+        } else if nav_end {
+            if let Some(last_idx) = self.queue.last_visible_index(&self.setlist_search) {
+                self.selected_list_index = Some(last_idx);
+                self.scroll_request = Some(SetlistScrollRequest::PinBottom(last_idx));
+            }
+        } else if nav_home {
+            // Snap back to the active song at the top; pressing Home again jumps to the 1st song.
+            let target = match self.queue.current_index {
+                Some(cur) if self.selected_list_index != Some(cur) && self.setlist_search.trim().is_empty() => {
+                    Some(cur)
+                }
+                _ => self.queue.first_visible_index(&self.setlist_search),
+            };
+            if let Some(idx) = target {
+                self.selected_list_index = Some(idx);
+                self.scroll_request = Some(SetlistScrollRequest::PinTop(idx));
+            }
+        } else if nav_enter && self.debounce_ok() {
+            if let Some(sel_idx) = self.selected_list_index {
+                let action = self.queue.select_or_queue_existing(sel_idx, is_playing);
+                self.execute_queue_action(action);
+                if is_playing {
+                    // After queueing as PRÓXIMA while playing, re-pin current song to top.
+                    if let Some(cur) = self.queue.current_index {
+                        self.scroll_request = Some(SetlistScrollRequest::PinTop(cur));
+                    }
+                }
+                self.selected_list_index = None;
+            }
         } else if toggle_mute_l {
             self.mute_l = !self.mute_l;
             if let Some(eng) = &mut self.engine {
@@ -1624,13 +1697,14 @@ impl LiveAudioApp {
 
             ui.label(
                 RichText::new(
-                    "Parado: clicar já toca | Tocando: clicar coloca como PRÓXIMA sem interromper.",
+                    "Cima/Baixo deslizar • End fim • Home atual • Enter tocar/fila • Esq/Dir ant/próx",
                 )
                 .size(11.5)
                 .color(Color32::from_gray(145)),
             );
 
             // Textual search bar (accent-insensitive, case-insensitive, multi-token, Ctrl+F)
+            let mut search_enter_idx: Option<usize> = None;
             ui.horizontal(|ui| {
                 let (icon_rect, _) =
                     ui.allocate_exact_size(Vec2::new(22.0, 32.0), egui::Sense::hover());
@@ -1657,9 +1731,60 @@ impl LiveAudioApp {
                     search_resp.request_focus();
                     self.focus_search_requested = false;
                 }
-                if search_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    self.setlist_search.clear();
-                    search_resp.surrender_focus();
+                if search_resp.has_focus() {
+                    let (esc, down, up, end_key, enter) = ui.input(|i| {
+                        (
+                            i.key_pressed(egui::Key::Escape),
+                            i.key_pressed(egui::Key::ArrowDown),
+                            i.key_pressed(egui::Key::ArrowUp),
+                            i.key_pressed(egui::Key::End),
+                            i.key_pressed(egui::Key::Enter),
+                        )
+                    });
+                    if esc {
+                        self.setlist_search.clear();
+                        self.selected_list_index = None;
+                        if let Some(cur) = self.queue.current_index {
+                            self.scroll_request = Some(SetlistScrollRequest::PinTop(cur));
+                        }
+                        search_resp.surrender_focus();
+                    } else if down {
+                        if let Some(t) = self.queue.step_visible(
+                            self.selected_list_index,
+                            &self.setlist_search,
+                            1,
+                        ) {
+                            self.selected_list_index = Some(t);
+                            self.scroll_request = Some(SetlistScrollRequest::Reveal(t));
+                        }
+                    } else if up {
+                        if let Some(t) = self.queue.step_visible(
+                            self.selected_list_index,
+                            &self.setlist_search,
+                            -1,
+                        ) {
+                            self.selected_list_index = Some(t);
+                            self.scroll_request = Some(SetlistScrollRequest::Reveal(t));
+                        }
+                    } else if end_key {
+                        if let Some(last_idx) = self.queue.last_visible_index(&self.setlist_search)
+                        {
+                            self.selected_list_index = Some(last_idx);
+                            self.scroll_request = Some(SetlistScrollRequest::PinBottom(last_idx));
+                        }
+                    } else if enter {
+                        let visible = self.queue.visible_indices(&self.setlist_search);
+                        let chosen = self
+                            .selected_list_index
+                            .filter(|idx| visible.contains(idx))
+                            .or_else(|| visible.first().copied());
+                        if let Some(idx) = chosen {
+                            search_enter_idx = Some(idx);
+                            self.setlist_search.clear();
+                            self.selected_list_index = None;
+                            search_resp.surrender_focus();
+                        }
+                    }
                 }
 
                 if !self.setlist_search.is_empty()
@@ -1678,6 +1803,16 @@ impl LiveAudioApp {
                 }
             });
 
+            if let Some(idx) = search_enter_idx {
+                if self.debounce_ok() {
+                    let action = self.queue.select_or_queue_existing(idx, is_playing);
+                    self.execute_queue_action(action);
+                    if let Some(cur) = self.queue.current_index {
+                        self.scroll_request = Some(SetlistScrollRequest::PinTop(cur));
+                    }
+                }
+            }
+
             ui.separator();
 
             let mut clicked_row: Option<usize> = None;
@@ -1689,10 +1824,14 @@ impl LiveAudioApp {
 
             let current_idx = self.queue.current_index;
             let next_idx = self.queue.next_index();
+            let selected_idx = self.selected_list_index;
             let total_rows = self.queue.entries.len();
             let default_end = self.queue.default_end_behavior;
+            let active_scroll_req = self.scroll_request.take();
+            let scroll_viewport_h = ui.available_height();
 
             egui::ScrollArea::vertical()
+                .id_salt("setlist_scroll_area")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     if self.queue.entries.is_empty() {
@@ -1749,6 +1888,7 @@ impl LiveAudioApp {
                         }
                         let is_cur = current_idx == Some(idx);
                         let is_next = next_idx == Some(idx);
+                        let is_selected = selected_idx == Some(idx);
                         let is_loading = self.decoding_entry_ids.contains(&entry.id);
                         let is_cached = self.decoded_cache.contains_key(&entry.path);
 
@@ -1761,9 +1901,15 @@ impl LiveAudioApp {
                         } else {
                             Color32::from_rgb(28, 30, 36)
                         };
+                        let row_stroke = if is_selected {
+                            egui::Stroke::new(2.0_f32, Color32::from_rgb(80, 200, 255))
+                        } else {
+                            egui::Stroke::NONE
+                        };
 
-                        egui::Frame::NONE
+                        let card_resp = egui::Frame::NONE
                             .fill(row_fill)
+                            .stroke(row_stroke)
                             .corner_radius(6.0)
                             .inner_margin(egui::Margin::symmetric(8, 6))
                             .show(ui, |ui| {
@@ -1973,6 +2119,25 @@ impl LiveAudioApp {
                                     );
                                 });
                             });
+
+                        match active_scroll_req {
+                            Some(SetlistScrollRequest::PinTop(t)) if t == idx => {
+                                card_resp.response.scroll_to_me(Some(egui::Align::TOP));
+                            }
+                            Some(SetlistScrollRequest::Reveal(t)) if t == idx => {
+                                card_resp.response.scroll_to_me(None);
+                            }
+                            Some(SetlistScrollRequest::PinBottom(t)) if t == idx => {
+                                card_resp.response.scroll_to_me(Some(egui::Align::BOTTOM));
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if !is_filtered && total_rows > 1 {
+                        // Trailing scroll runway so even songs near the end of the setlist
+                        // can advance cleanly to the TOP of the viewport when active.
+                        ui.add_space((scroll_viewport_h - 86.0).max(0.0));
                     }
                 });
 
@@ -1983,6 +2148,7 @@ impl LiveAudioApp {
             }
             if let Some(idx) = clicked_row {
                 if self.debounce_ok() {
+                    self.selected_list_index = None;
                     let action = self.queue.select_or_queue_existing(idx, is_playing);
                     self.execute_queue_action(action);
                 }
@@ -2087,6 +2253,19 @@ impl eframe::App for LiveAudioApp {
         });
         if !dropped_paths.is_empty() {
             self.handle_incoming_files(dropped_paths);
+        }
+
+        // Auto-advance setlist scroll to keep the currently executing/armed song at the TOP
+        // of the viewport whenever the active song changes (without removing played tracks).
+        let cur_entry_id = self.queue.current_entry().map(|e| e.id);
+        if cur_entry_id != self.last_tracked_current_id {
+            self.last_tracked_current_id = cur_entry_id;
+            if let Some(cur_idx) = self.queue.current_index {
+                self.scroll_request = Some(SetlistScrollRequest::PinTop(cur_idx));
+                if self.selected_list_index == Some(cur_idx) {
+                    self.selected_list_index = None;
+                }
+            }
         }
 
         // M3 #3 & #4: Clean 50/50 2-column stage grid (Left = Execution, Right = Setlist)!

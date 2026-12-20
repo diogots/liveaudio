@@ -333,6 +333,56 @@ impl ShowQueue {
         self.next_index().and_then(|i| self.entries.get(i))
     }
 
+    /// Return all entry indices currently visible under `query` (full list when `query` is blank).
+    pub fn visible_indices(&self, query: &str) -> Vec<usize> {
+        if query.trim().is_empty() {
+            (0..self.entries.len()).collect()
+        } else {
+            self.entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| e.matches_query(query).then_some(i))
+                .collect()
+        }
+    }
+
+    /// Move a keyboard playlist cursor by `delta` visible rows (e.g., `+1` for ArrowDown, `-1` for ArrowUp,
+    /// `+5`/`-5` for PageDown/PageUp) without interrupting playback.
+    pub fn step_visible(&self, current_sel: Option<usize>, query: &str, delta: isize) -> Option<usize> {
+        let visible = self.visible_indices(query);
+        if visible.is_empty() {
+            return None;
+        }
+        let anchor_pos = current_sel
+            .and_then(|sel| visible.iter().position(|&i| i == sel))
+            .or_else(|| {
+                self.current_index
+                    .and_then(|cur| visible.iter().position(|&i| i == cur))
+            });
+
+        let target_pos = match anchor_pos {
+            Some(pos) => (pos as isize + delta).clamp(0, (visible.len() - 1) as isize) as usize,
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    visible.len() - 1
+                }
+            }
+        };
+        Some(visible[target_pos])
+    }
+
+    /// Return the first visible entry index under `query`.
+    pub fn first_visible_index(&self, query: &str) -> Option<usize> {
+        self.visible_indices(query).first().copied()
+    }
+
+    /// Return the last visible entry index under `query` (End shortcut).
+    pub fn last_visible_index(&self, query: &str) -> Option<usize> {
+        self.visible_indices(query).last().copied()
+    }
+
     /// Move entry up by one slot while keeping `current_index` locked to the active song (RF-03).
     pub fn move_up(&mut self, idx: usize) {
         if idx == 0 || idx >= self.entries.len() {
@@ -559,5 +609,39 @@ mod tests {
 
         assert!(q.entries[2].matches_query("evidencias wav"));
         assert!(!q.entries[2].matches_query("evidencias mp3"));
+    }
+
+    #[test]
+    fn test_keyboard_playlist_navigation_step_end_and_filter() {
+        let mut q = ShowQueue::default();
+        q.add_files(
+            vec![
+                PathBuf::from("01 - Evidencias.wav"),
+                PathBuf::from("02 - Coracao.wav"),
+                PathBuf::from("03 - Castigo.wav"),
+                PathBuf::from("04 - Pode Chorar.wav"),
+                PathBuf::from("05 - Evidencias Acustico.wav"),
+            ],
+            false,
+        );
+        // Currently at index 0; stepping down slides cursor without changing current_index.
+        assert_eq!(q.current_index, Some(0));
+        let sel = q.step_visible(None, "", 1);
+        assert_eq!(sel, Some(1));
+        assert_eq!(q.current_index, Some(0));
+
+        // Step down again and clamp at end.
+        assert_eq!(q.step_visible(sel, "", 10), Some(4));
+        // Step up from end.
+        assert_eq!(q.step_visible(Some(4), "", -1), Some(3));
+        // Jump straight to last & first song.
+        assert_eq!(q.last_visible_index(""), Some(4));
+        assert_eq!(q.first_visible_index(""), Some(0));
+
+        // With search filter active ("evidencias" -> indices 0 and 4):
+        assert_eq!(q.visible_indices("evidencias"), vec![0, 4]);
+        assert_eq!(q.step_visible(Some(0), "evidencias", 1), Some(4));
+        assert_eq!(q.step_visible(Some(4), "evidencias", -1), Some(0));
+        assert_eq!(q.last_visible_index("evidencias"), Some(4));
     }
 }
