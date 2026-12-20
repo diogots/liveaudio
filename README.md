@@ -6,7 +6,7 @@
 
 ### Player Desktop Nativo em Rust para Disparo de VS em Show (`L = Click/Guia` | `R = VS Mono`)
 
-**Zero travamentos • Zero estalos • Zero vazamento de Click no PA • Executável único de 8,4 MB**
+**Zero travamentos • Zero estalos • Zero vazamento de Click no PA • Executável único de 8,5 MB**
 
 [![Release](https://img.shields.io/github/v/release/diogots/liveaudio?style=for-the-badge&color=22c55e&label=Download)](https://github.com/diogots/liveaudio/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows_10%2F11-x64_Standalone-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/diogots/liveaudio/releases/latest)
@@ -16,7 +16,7 @@
 
 <br/>
 
-[**⬇️ Baixar `liveaudio.exe` (v1.1.1 — 100% Portátil)**](https://github.com/diogots/liveaudio/releases/latest) • [**📖 Guia Rápido de Palco**](./docs/GUIA_DE_PALCO.md) • [**📋 Requisitos & Regras**](./docs/REQUISITOS.md) • [**💼 Licença Comercial**](./COMMERCIAL_LICENSE.md)
+[**⬇️ Baixar `liveaudio.exe` (v1.2.0 — 100% Portátil)**](https://github.com/diogots/liveaudio/releases/latest) • [**📖 Guia Rápido de Palco**](./docs/GUIA_DE_PALCO.md) • [**📋 Requisitos & Regras**](./docs/REQUISITOS.md) • [**💼 Licença Comercial**](./COMMERCIAL_LICENSE.md)
 
 </div>
 
@@ -77,27 +77,35 @@ Cada funcionalidade do **LiveAudio** nasceu diretamente de um problema chato que
   - Abre `.wav`, `.flac`, `.mp3`, `.m4a`, `.ogg` (`symphonia`) e **`.wma` nativamente** (Windows Media Foundation), convertendo automaticamente em background (`rubato`) para a taxa nativa da placa (`48 kHz`).
   - Permite ajustar **Trim VS (`-12` a `+6 dB`)** e modo **Pausar / Auto-Próxima** individualmente por música, salvando tudo em setlists `.json` com escrita atômica.
 
-### 10. 💻 *"A tela do notebook apagou no meio do show — ou o PC principal falhou na hora H!"*
+### 10. 🎼 *"O cantor está com a voz cansada hoje — precisa baixar 1 ou 2 semitons sem regravar o VS!"*
+- **O perrengue**: Mudar o tom de um VS antes do show normalmente exige abrir uma DAW, exportar tudo de novo e rezar para não desincronizar o Click nem alterar o BPM.
+- **Como o LiveAudio resolve → `Tom VS (R)` (`-6` a `+6 semitons`, Off-RT em Rust Puro)**:
+  - Ajuste em semitons **exclusivamente no Canal R (VS)** — por música no setlist `.json` ou pelo controle rápido no painel esquerdo **antes de dar Play** (bloqueado durante a execução e sob *Travar Palco*).
+  - **Click (L) 100% intacto e `0-sample drift`**: Phase Vocoder STFT (`realfft` com *Identity Phase Locking*) + resampling *windowed-sinc* (`rubato`) em worker dedicado fora da thread RT, compartilhando o canal L via `Arc` sem cópia (**`0%` de carga na thread WASAPI RT** e **`0 ms`** de latência extra no disparo).
+
+### 11. 💻 *"A tela do notebook apagou no meio do show — ou o PC principal falhou na hora H!"*
 - **O perrengue**: Economia de energia suspende o notebook no palco, alguém esbarra na tela touch durante a música, ou você precisa rodar o show num notebook reserva recém-formatado sem tempo para instalar programas.
 - **Como o LiveAudio resolve → Anti-Suspensão + Trava de Palco + `.exe` 100% Portátil**:
   - Bloqueia automaticamente suspensão e desligamento de tela enquanto aberto (`SetThreadExecutionState`).
   - **Travar Palco (*Stage Lock*)** bloqueia alterações de dispositivo, reordenação e configurações contra toques acidentais.
-  - Compilado com **`+crt-static`** em **1 único `liveaudio.exe` de `8,4 MB`**: jogue num pendrive e rode em qualquer Windows 10/11 (64-bit) sem instalador, sem DLLs extras e sem internet.
+  - Compilado com **`+crt-static`** em **1 único `liveaudio.exe` de `8,5 MB`**: jogue num pendrive e rode em qualquer Windows 10/11 (64-bit) sem instalador, sem DLLs extras e sem internet.
 
 ---
 
 ## ⚡ Comparativo Rápido
 
-| Critério de Palco | Players Comuns | DAWs Completas | **🎚️ LiveAudio v1.1** |
+| Critério de Palco | Players Comuns | DAWs Completas | **🎚️ LiveAudio v1.2** |
 | :--- | :---: | :---: | :---: |
 | **Isolamento L/R via WASAPI Exclusive** | ❌ Mixer Windows | ⚠️ Config complexa | ✅ **Nativo + Botões Testar L / R** |
+| **Ajuste de tom (`-6..+6 st`) só no VS (R)** | ❌ Muda BPM / distorce Click | ⚠️ Complexo / pesado | ✅ **Phase Vocoder Off-RT (`0%` CPU RT, `0` drift)** |
 | **Pular silêncio / click sobrando no fim (VS)** | ❌ | ⚠️ Edição manual | ✅ **Detecção automática no R (`-45 dBFS` + `400 ms`)** |
 | **Anunciar nome da música no Click (1,5x)** | ❌ | ⚠️ Gravar áudio à mão | ✅ **Pré-roll offline em memória (só no L)** |
 | **Intervalo em segundos entre músicas (Segue)** | ❌ | ⚠️ Manual na timeline | ✅ **Configurável (`0.0–30.0 s`) com contagem** |
+| **Navegação 100% sem mouse + auto-scroll** | ❌ | ❌ | ✅ **`↑`/`↓`/`End`/`Home`/`Enter` + ativa no topo** |
 | **Clicar em outra música durante o show** | ❌ Corta a música atual! | ⚠️ Complexo | ✅ **Enfileira como PRÓXIMA sem corte** |
 | **Segurar fila pro cantor falar** | ❌ | ❌ Manual | ✅ **Botão `ESPERAR / ▶ RETOMAR` (1 toque)** |
 | **Formatos `WMA`, `MP3`, `WAV`, `FLAC`, `M4A`** | ✅ | ⚠️ Sem WMA nativo | ✅ **Todos nativos (incl. WMA via Media Foundation)** |
-| **Peso / Instalação no PC de palco** | Instalador + DLLs | Gigabytes + Licença | ✅ **1 único `.exe` portátil de 8,4 MB** |
+| **Peso / Instalação no PC de palco** | Instalador + DLLs | Gigabytes + Licença | ✅ **1 único `.exe` portátil de 8,5 MB** |
 | **Uso de CPU Real-Time (48 kHz / 256 frames)** | Instável | Alto | ✅ **`< 1%` RT CPU • `0 XRUNs`** |
 
 ---
@@ -107,10 +115,12 @@ Cada funcionalidade do **LiveAudio** nasceu diretamente de um problema chato que
 ```mermaid
 flowchart LR
     A["🎵 VS Estéreo Splitado\nWAV • FLAC • MP3 • WMA • M4A"] --> B["⚙️ Decoder Background\nsymphonia + Media Foundation\nResampler rubato (48 kHz)\nDetecção de Silêncio Final (só R)"]
+    B -->|"pitch != 0 st\n(só R; L zero-copy)"| P["🎼 Pitch Worker Off-RT\nPhase Vocoder STFT (realfft)\n+ SincFixedIn (0-sample drift)"]
     T["🗣️ Worker TTS Offline\nWinRT OneCore (1,5x em memória)\nCorte por ',' ou '-'"] -->|"Pré-roll exclusivo L"| C
-    B --> C["🧠 Engine Hard-Real-Time Rust\nCallback Lock-Free (rtrb)\nRampas Cosseno Click-Free"]
-    C -->|"Canal L (0.0 crosstalk)"| D["🎧 Canal L — Click / Guia + Voz\nFone / IEM da Banda\n(Sem compressão)"]
-    C -->|"Canal R + Limiter -1.0 dBFS"| E["🔊 Canal R — VS Mono\nDirect Box → Mesa / PA (FOH)\n(Zero vazamento de Click/Voz)"]
+    B -->|"pitch == 0 st (bypass)"| C["🧠 Engine Hard-Real-Time Rust\nCallback Lock-Free (rtrb)\nRampas Cosseno Click-Free"]
+    P --> C
+    C -->|"Canal L (0.0 crosstalk)"| D["🎧 Canal L — Click / Guia + Voz\nFone / IEM da Banda\n(Tom intacto • Sem compressão)"]
+    C -->|"Canal R + Limiter -1.0 dBFS"| E["🔊 Canal R — VS Mono\nDirect Box → Mesa / PA (FOH)\n(Tom ajustável • Zero vazamento L)"]
 ```
 
 - **Zero alocações de memória, zero mutexes e zero I/O de disco** dentro da thread de áudio real-time (`liveaudio-wasapi-rt`).
@@ -121,7 +131,7 @@ flowchart LR
 
 ## ⬇️ Download e Uso Rápido
 
-1. Baixe **`liveaudio.exe`** na página de [**Releases (v1.1.1)**](https://github.com/diogots/liveaudio/releases/latest).
+1. Baixe **`liveaudio.exe`** na página de [**Releases (v1.2.0)**](https://github.com/diogots/liveaudio/releases/latest).
 2. Execute o `liveaudio.exe` *(na 1ª vez em outro PC, se o Windows SmartScreen aparecer, clique em **Mais informações → Executar assim mesmo**)*.
 3. Selecione sua placa em **WASAPI Exclusive**, confira o cabeamento com **`TESTAR L (CLICK)`** e **`TESTAR R (VS)`**, escolha suas opções de automação (*Pular silêncio final*, *Anunciar nome no Click*, *Intervalo*) e adicione suas músicas.
 
@@ -157,14 +167,14 @@ Pré-requisitos no Windows: **Rust (`rustup`)** + **Visual Studio 2022 C++ Build
 git clone https://github.com/diogots/liveaudio.git
 cd liveaudio
 
-# Rodar todos os 18 testes (inclui soak test de 30 min @ 48 kHz, decode WAV/MP3/WMA, silêncio R e TTS WinRT)
+# Rodar todos os 22 testes (inclui soak test de 30 min @ 48 kHz, decode WAV/MP3/WMA, silêncio R, TTS WinRT e Pitch Shifter)
 cargo test --release
 
 # Gerar o executável único 100% standalone (target\release\liveaudio.exe)
 cargo build --release
 ```
 
-> **Benchmarks automatizados (`cargo test --release`)**: **18/18 testes aprovados** sem warnings — varredura de 10 s de silêncio final em **`~1,2 ms`**, síntese TTS pt-BR em memória em **`~27 ms`** (`~180 KB`/faixa em RAM), e *soak test* de **30 minutos contínuos de DSP a 48 kHz** abaixo de **`< 0,3%` de carga RT**.
+> **Benchmarks automatizados (`cargo test --release`)**: **22/22 testes aprovados** sem warnings — varredura de 10 s de silêncio final em **`~1,2 ms`**, síntese TTS pt-BR em memória em **`~42 ms`** (`~180 KB`/faixa), transposição de 4 min @ 48 kHz mono em **`~5,9 s`** em background (`0%` CPU RT, `0-sample drift`), e *soak test* de **30 minutos contínuos de DSP a 48 kHz** abaixo de **`< 0,3%` de carga RT**.
 
 ---
 

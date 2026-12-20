@@ -1,4 +1,4 @@
-# Guia Rápido de Palco & Soundcheck — LiveAudio v1.1.1
+# Guia Rápido de Palco & Soundcheck — LiveAudio v1.2.0
 
 Manual prático para preparar o notebook Windows, conferir o isolamento **L (Click) / R (VS)** na passagem de som e operar o show 100% pelo teclado ou touchscreen com máxima segurança.
 
@@ -41,6 +41,7 @@ Manual prático para preparar o notebook Windows, conferir o isolamento **L (Cli
    - **Padrão ao fim**: `Pausar (Stop at End)` ou `Auto-Próxima (Segue)` + **`Intervalo`** (`0.0–30.0 s`) se quiser um respiro automático entre faixas emendadas.
    - **`Pular silêncio final (VS)`**: ativo para eliminar sobras longas de silêncio ou click-only no fim dos arquivos (com margem segura de `400 ms` no canal R).
    - **`Anunciar nome no Click (1,5x)`**: dê Play em uma faixa de teste e confirme que a voz falando o título toca **exclusivamente nos fones (L)** com **silêncio absoluto no PA (R)**.
+   - **`Tom VS (R)` (`-6` a `+6 st`)**: se o cantor precisar baixar ou subir o tom de alguma música, ajuste na linha da faixa (salvo no `.json`) ou no controle rápido `Tom VS (R)` **antes de dar Play** — apenas o Canal R (VS) é transposto, mantendo o Click (L) intacto e no mesmo BPM.
 7. Dê play em 1 música real com o **Mute L** e depois **Mute R** para confirmar isolamento total; se alguma faixa `.mp3`/`.wma` mostrar o aviso `Lossy`, confira no PA se não há leve vazamento de *Joint Stereo* no arquivo original.
 8. Clique em **`Ocultar Saída`** e ative **`Travar Palco`** (*Stage Lock*) antes de iniciar o show!
 
