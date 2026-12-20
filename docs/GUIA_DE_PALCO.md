@@ -1,6 +1,6 @@
-# Guia Rápido de Palco & Soundcheck — LiveAudio v1.0
+# Guia Rápido de Palco & Soundcheck — LiveAudio v1.1.1
 
-Manual prático para preparar o notebook Windows, conferir o isolamento **L (Click) / R (VS)** na passagem de som e operar o show com máxima segurança.
+Manual prático para preparar o notebook Windows, conferir o isolamento **L (Click) / R (VS)** na passagem de som e operar o show 100% pelo teclado ou touchscreen com máxima segurança.
 
 ---
 
@@ -14,7 +14,7 @@ Manual prático para preparar o notebook Windows, conferir o isolamento **L (Cli
      - **Áudio espacial**: **Desativado**
    - Sempre dê preferência ao modo **WASAPI Exclusive** dentro do LiveAudio (ele ignora o mixer e os efeitos do Windows automaticamente).
 4. **Modo Avião / Não Perturbe**: desative notificações do Windows e atualizações automáticas antes de subir no palco.
-5. **Associar arquivos (Opcional)**: clique com o botão direito em um `.mp3`/`.wma`/`.wav` → *Abrir com → Escolher outro aplicativo → `liveaudio.exe`*. Como o LiveAudio é **Singleton**, clicar em arquivos no Explorer adiciona/dispara direto na mesma janela!
+5. **Associar arquivos (Opcional)**: clique com o botão direito em um `.mp3`/`.wma`/`.wav` → *Abrir com → Escolher outro aplicativo → `liveaudio.exe`*. Como o LiveAudio opera em **Instância Única (Singleton)**, clicar em arquivos no Explorer adiciona/dispara direto na mesma janela!
 
 ---
 
@@ -22,7 +22,7 @@ Manual prático para preparar o notebook Windows, conferir o isolamento **L (Cli
 
 - **Saída P2 estéreo do PC ou Interface USB (Out 1–2)**:
   - Use um **cabo Y estéreo (P2 TRS → 2x P10 TS mono)** ou cabos individuais da interface.
-  - **Canal L (Ponta / Branco ou Azul)** → **Direct Box / Mesa de Fone (IEM)** do baterista/banda (**Click + Guia**).
+  - **Canal L (Ponta / Branco ou Azul)** → **Direct Box / Mesa de Fone (IEM)** do baterista/banda (**Click + Guia + Voz de Pré-roll**).
   - **Canal R (Anel / Vermelho)** → **Direct Box (com Ground Lift)** → **Mesa de Som / PA (FOH)** (**VS Mono**).
 - *Dica*: sempre use Direct Box (passiva ou ativa com *Ground Lift*) na saída para a mesa de som para eliminar ruído de terra (`60 Hz` hum) e proteger a saída do notebook contra *phantom power* (+48V).
 
@@ -37,29 +37,37 @@ Manual prático para preparar o notebook Windows, conferir o isolamento **L (Cli
 4. Pare o Teste L e clique em **`TESTAR R (VS)`**:
    - Confirme que o tom toca **somente no PA / mesa de som** e ajuste o ganho de entrada da mesa para deixar margem limpa (*headroom*).
 5. Carregue seu setlist salvo (**Abrir Setlist `.json`**) ou adicione as faixas da noite.
-6. Dê play em 1 música real com o **Mute L** e depois **Mute R** para confirmar isolamento total; se alguma faixa `.mp3`/`.wma` mostrar o aviso `Lossy`, confira no PA se não há leve vazamento de *Joint Stereo* no arquivo original.
-7. Clique em **`Ocultar Saída`** e ative **`Travar Palco`** (*Stage Lock*) antes de iniciar o show!
+6. Configure suas opções de automação na coluna direita conforme o formato do show:
+   - **Padrão ao fim**: `Pausar (Stop at End)` ou `Auto-Próxima (Segue)` + **`Intervalo`** (`0.0–30.0 s`) se quiser um respiro automático entre faixas emendadas.
+   - **`Pular silêncio final (VS)`**: ativo para eliminar sobras longas de silêncio ou click-only no fim dos arquivos (com margem segura de `400 ms` no canal R).
+   - **`Anunciar nome no Click (1,5x)`**: dê Play em uma faixa de teste e confirme que a voz falando o título toca **exclusivamente nos fones (L)** com **silêncio absoluto no PA (R)**.
+7. Dê play em 1 música real com o **Mute L** e depois **Mute R** para confirmar isolamento total; se alguma faixa `.mp3`/`.wma` mostrar o aviso `Lossy`, confira no PA se não há leve vazamento de *Joint Stereo* no arquivo original.
+8. Clique em **`Ocultar Saída`** e ative **`Travar Palco`** (*Stage Lock*) antes de iniciar o show!
 
 ---
 
-## 4. Atalhos de Teclado no Palco
+## 4. Atalhos de Teclado no Palco (100% Sem Mouse)
 
 | Tecla | Ação |
 | :--- | :--- |
-| **`Espaço`** | **PLAY / STOP** (com rampa suave *click-free* e proteção anti-duplo toque) |
-| **`Esc`** ou **`F12`** | **PANIC STOP** (fade-out suave de emergência `350 ms` sem estalo no PA) |
-| **`H`** ou **`P`** | **ESPERAR / ▶ RETOMAR** (segura o disparo automático ao fim da música atual para o cantor falar; aperte de novo para retomar a fila) |
-| **`→`** ou **`↓`** | Avançar / armar **Próxima** música |
-| **`←`** ou **`↑`** | Voltar / armar música **Anterior** |
-| **`M`** | **Mute / Unmute Canal L** (Click / Guia) |
+| **`Espaço`** | **PLAY / STOP** (com rampa suave *click-free* e proteção anti-duplo toque; durante intervalo dispara a próxima imediatamente) |
+| **`Esc`** ou **`F12`** | **PANIC STOP** (fade-out suave de emergência `350 ms` sem estalo no PA / cancela contagem de intervalo) |
+| **`H`** ou **`P`** | **ESPERAR / ▶ RETOMAR** (segura o disparo automático ao fim da música atual ou cancela o intervalo para o cantor falar; aperte de novo para retomar a fila) |
+| **`↑`** / **`↓`** | **Deslizar pela playlist** (move o cursor visual ciano e rola o setlist sem interromper a música atual) |
+| **`PageUp`** / **`PageDown`** | **Deslizar rápido** pela playlist (5 músicas por vez) |
+| **`End`** | **Ir para a última música** da playlist (destaca e rola até o fim) |
+| **`Home`** | **Voltar para a música em execução** no topo da lista *(2º toque vai para a 1ª faixa)* |
+| **`Enter`** | **Acionar música destacada**: toca imediatamente (se parado) ou coloca como `PRÓXIMA` (se tocando — RN-02) |
+| **`→`** / **`←`** | **Próxima / Anterior** no transporte (avança/volta e posiciona a ativa no topo da lista) |
+| **`M`** | **Mute / Unmute Canal L** (Click / Guia / Voz) |
 | **`Shift + M`** | **Mute / Unmute Canal R** (VS Mono / PA) |
-| **`Ctrl + F`** | **Buscar música** na lista do setlist (ignora acentos; `Esc` limpa/sai da busca) |
+| **`Ctrl + F`** | **Buscar música** no setlist (ignora acentos; `↑`/`↓`/`End` + `Enter` já seleciona/enfileira e limpa; `Esc` cancela e volta à ativa) |
 
 ---
 
 ## 5. Preparação Opcional de Stems (Padronização 48 kHz WAV)
 
-Embora o LiveAudio decodifique **`.wma`, `.mp3`, `.m4a`, `.wav` e `.flac`** nativamente, para máxima qualidade e zero *Joint Stereo* em shows importantes, você pode padronizar seus arquivos usando o `FFmpeg` instalado:
+Embora o LiveAudio decodifique **`.wma`, `.mp3`, `.m4a`, `.wav`, `.flac` e `.ogg`** nativamente, para máxima qualidade e zero *Joint Stereo* em shows importantes, você pode padronizar seus arquivos usando o `FFmpeg`:
 
 ```powershell
 # Converter MP3/WMA para WAV 48 kHz 24-bit lossless
