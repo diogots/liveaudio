@@ -1,5 +1,6 @@
 pub mod dsp;
 pub mod engine;
+pub mod pitch;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -72,6 +73,9 @@ pub struct TrackMetadata {
     /// Effective duration after trimming trailing silence detected on R (VS).
     #[serde(default)]
     pub trimmed_duration_sec: f64,
+    /// Pitch transposition applied to R (VS) in semitones (-6..=+6; 0 = original).
+    #[serde(default)]
+    pub pitch_semitones: i8,
     pub is_lossy: bool,
     pub was_resampled: bool,
     pub is_mono_warning: bool,
@@ -79,13 +83,13 @@ pub struct TrackMetadata {
 
 /// Fully decoded stereo planar buffer at the output engine's native sample rate.
 /// Channel separation contract (RN-01):
-/// - `left`  = Click / Guide (IEMs)
+/// - `left`  = Click / Guide (IEMs) — shared via `Arc` across pitched variants (zero copy)
 /// - `right` = VS Mono (FOH / PA)
 #[derive(Debug)]
 pub struct DecodedTrack {
     pub metadata: TrackMetadata,
-    pub left: Vec<f32>,
-    pub right: Vec<f32>,
+    pub left: Arc<Vec<f32>>,
+    pub right: Arc<Vec<f32>>,
     /// Effective end frame computed by scanning `right` (VS) backwards for trailing silence
     /// plus a safety reverb/tail margin. Always `<= frame_count()`.
     pub trimmed_end_frame: usize,

@@ -22,6 +22,9 @@ pub struct SetlistEntry {
     pub title: String,
     /// Per-song VS (channel R) trim in dB (-12.0 .. +6.0 dB) (RF-05).
     pub trim_r_db: f32,
+    /// Per-song VS (channel R) pitch transposition in semitones (-6 .. +6; 0 = original).
+    #[serde(default)]
+    pub pitch_semitones: i8,
     /// Optional per-song override for EndBehavior; falls back to setlist default if None.
     pub end_behavior: Option<EndBehavior>,
     /// Cached metadata populated once decoded.
@@ -139,6 +142,7 @@ impl ShowQueue {
             path,
             title,
             trim_r_db: 0.0,
+            pitch_semitones: 0,
             end_behavior: None,
             metadata: None,
             missing_on_disk,
@@ -470,6 +474,7 @@ impl ShowQueue {
             } else {
                 max_id = max_id.max(entry.id);
             }
+            entry.pitch_semitones = entry.pitch_semitones.clamp(-6, 6);
             entry.missing_on_disk = !entry.path.is_file();
             entry.metadata = None;
         }
@@ -543,6 +548,8 @@ mod tests {
         q.default_end_behavior = EndBehavior::Segue;
         q.add_files(vec![PathBuf::from("track1.mp3"), PathBuf::from("track2.wma")], false);
         q.entries[0].trim_r_db = -2.5;
+        q.entries[0].pitch_semitones = -2;
+        q.entries[1].pitch_semitones = 3;
 
         let path = std::env::temp_dir().join("liveaudio_setlist_test.json");
         q.save_to_file(&path).expect("save setlist");
@@ -557,6 +564,18 @@ mod tests {
         assert_eq!(loaded.default_end_behavior, EndBehavior::Segue);
         assert_eq!(loaded.entries.len(), 2);
         assert_eq!(loaded.entries[0].trim_r_db, -2.5);
+        assert_eq!(loaded.entries[0].pitch_semitones, -2);
+        assert_eq!(loaded.entries[1].pitch_semitones, 3);
+
+        // Backwards compatibility: legacy v1.0/v1.1 JSON without `pitch_semitones` defaults to 0.
+        let legacy_json = r#"{
+            "version": 1,
+            "name": "Legacy",
+            "default_end_behavior": "StopAtEnd",
+            "entries": [{ "id": 1, "path": "old.wav", "title": "old", "trim_r_db": 0.0, "end_behavior": null }]
+        }"#;
+        let parsed: SetlistFile = serde_json::from_str(legacy_json).expect("legacy json must parse");
+        assert_eq!(parsed.entries[0].pitch_semitones, 0);
     }
 
     #[test]

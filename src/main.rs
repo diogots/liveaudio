@@ -19,6 +19,10 @@ mod tts;
 mod ui_widgets;
 
 use crate::audio::engine::{list_output_devices, set_show_awake_guard, AudioEngine};
+use crate::audio::pitch::{
+    spawn_pitch_worker, PitchPurpose, PitchRequest, PitchResponse, MAX_PITCH_SEMITONES,
+    MIN_PITCH_SEMITONES,
+};
 use crate::audio::{
     db_to_linear, AudioCommand, DecodedTrack, OutputDeviceInfo, TestToneChannel, TransportState,
     WasapiMode,
@@ -40,6 +44,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const MAX_DECODED_CACHE: usize = 4;
+const MAX_PITCHED_CACHE: usize = 4;
 const MAX_TTS_CACHE: usize = 64;
 const TTS_PLAY_WAIT_FAILSAFE_MS: u64 = 750;
 
@@ -111,12 +116,17 @@ struct LiveAudioApp {
     last_setlist_path: Option<PathBuf>,
     decoded_cache: HashMap<PathBuf, Arc<DecodedTrack>>,
     cache_order: VecDeque<PathBuf>,
+    pitched_cache: HashMap<(PathBuf, i8), Arc<DecodedTrack>>,
+    pitched_cache_order: VecDeque<(PathBuf, i8)>,
     decoding_entry_ids: Vec<u64>,
+    pitching_entry_ids: HashMap<u64, i8>,
     last_finished_seq: u64,
     scrub_preview: Option<f32>,
 
     decode_tx: Sender<DecodeRequest>,
     decode_rx: Receiver<DecodeResponse>,
+    pitch_tx: Sender<PitchRequest>,
+    pitch_rx: Receiver<PitchResponse>,
     tts_tx: Sender<TtsRequest>,
     tts_rx: Receiver<TtsResponse>,
     tts_cache: HashMap<(String, u32), Arc<Vec<f32>>>,
@@ -159,6 +169,7 @@ impl LiveAudioApp {
 
         let (decode_tx, worker_rx) = mpsc::channel::<DecodeRequest>();
         let (worker_tx, decode_rx) = mpsc::channel::<DecodeResponse>();
+        let (pitch_tx, pitch_rx) = spawn_pitch_worker();
         let (tts_tx, tts_rx) = spawn_tts_worker();
 
         thread::Builder::new()
@@ -205,11 +216,16 @@ impl LiveAudioApp {
             last_setlist_path: saved_cfg.last_setlist_path,
             decoded_cache: HashMap::new(),
             cache_order: VecDeque::new(),
+            pitched_cache: HashMap::new(),
+            pitched_cache_order: VecDeque::new(),
             decoding_entry_ids: Vec::new(),
+            pitching_entry_ids: HashMap::new(),
             last_finished_seq: 0,
             scrub_preview: None,
             decode_tx,
             decode_rx,
+            pitch_tx,
+            pitch_rx,
             tts_tx,
             tts_rx,
             tts_cache: HashMap::new(),
@@ -313,6 +329,9 @@ impl LiveAudioApp {
                 if new_sr != prev_sr {
                     self.decoded_cache.clear();
                     self.cache_order.clear();
+                    self.pitched_cache.clear();
+                    self.pitched_cache_order.clear();
+                    self.pitching_entry_ids.clear();
                     self.tts_cache.clear();
                     self.tts_cache_order.clear();
                     self.tts_in_flight.clear();
@@ -621,6 +640,87 @@ impl LiveAudioApp {
         }
     }
 
+    fn decode_purpose_to_pitch(p: DecodePurpose) -> PitchPurpose {
+        match p {
+            DecodePurpose::PlayNow => PitchPurpose::PlayNow,
+            DecodePurpose::ArmOnly => PitchPurpose::ArmOnly,
+            DecodePurpose::PreloadOnly => PitchPurpose::PreloadOnly,
+        }
+    }
+
+    fn deliver_ready_track(
+        &mut self,
+        entry_id: u64,
+        title: &str,
+        track: Arc<DecodedTrack>,
+        trim_r_linear: f32,
+        purpose: DecodePurpose,
+    ) {
+        match purpose {
+            DecodePurpose::PlayNow => {
+                self.fire_load_and_play_or_wait_tts(entry_id, title, track, trim_r_linear);
+            }
+            DecodePurpose::ArmOnly => {
+                let preroll_l = self.cached_preroll_for_title(title);
+                if let Some(eng) = &mut self.engine {
+                    eng.send(AudioCommand::LoadActiveTrack {
+                        track,
+                        trim_r_linear,
+                        preroll_l,
+                    });
+                }
+            }
+            DecodePurpose::PreloadOnly => {}
+        }
+    }
+
+    fn request_pitch_shift(
+        &mut self,
+        entry_id: u64,
+        path: PathBuf,
+        source: Arc<DecodedTrack>,
+        semitones: i8,
+        purpose: DecodePurpose,
+    ) {
+        let clamped = semitones.clamp(MIN_PITCH_SEMITONES, MAX_PITCH_SEMITONES);
+        self.pitching_entry_ids.insert(entry_id, clamped);
+        let _ = self.pitch_tx.send(PitchRequest {
+            entry_id,
+            path,
+            source,
+            semitones: clamped,
+            purpose: Self::decode_purpose_to_pitch(purpose),
+        });
+    }
+
+    fn store_pitched_in_cache(&mut self, key: (PathBuf, i8), track: Arc<DecodedTrack>) {
+        if !self.pitched_cache.contains_key(&key) {
+            self.pitched_cache_order.push_back(key.clone());
+        }
+        self.pitched_cache.insert(key, track);
+
+        let keep_cur = self
+            .queue
+            .current_entry()
+            .map(|e| (e.path.clone(), e.pitch_semitones));
+        let keep_next = self
+            .queue
+            .next_entry()
+            .map(|e| (e.path.clone(), e.pitch_semitones));
+
+        while self.pitched_cache.len() > MAX_PITCHED_CACHE {
+            if let Some(oldest) = self.pitched_cache_order.pop_front() {
+                if keep_cur.as_ref() == Some(&oldest) || keep_next.as_ref() == Some(&oldest) {
+                    self.pitched_cache_order.push_back(oldest);
+                    break;
+                }
+                self.pitched_cache.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
     fn dispatch_entry_load(&mut self, idx: usize, purpose: DecodePurpose) {
         let Some(entry) = self.queue.entries.get(idx) else {
             return;
@@ -629,6 +729,9 @@ impl LiveAudioApp {
         let path = entry.path.clone();
         let title = entry.title.clone();
         let trim_r_linear = db_to_linear(entry.trim_r_db);
+        let pitch_st = entry
+            .pitch_semitones
+            .clamp(MIN_PITCH_SEMITONES, MAX_PITCH_SEMITONES);
 
         // Kick off TTS synthesis in parallel with audio decode/cache lookup so preroll is instant.
         let _ = self.request_tts_for_title(&title);
@@ -637,27 +740,31 @@ impl LiveAudioApp {
             self.pending_tts_play = None;
         }
 
-        // Fast path: already pre-decoded in RAM cache (< 1 ms instant trigger!).
-        if let Some(cached) = self.decoded_cache.get(&path).cloned() {
+        // Fast path 1: pitched variant already ready in RAM cache (< 1 ms instant trigger!).
+        if pitch_st != 0 {
+            if let Some(pitched) = self.pitched_cache.get(&(path.clone(), pitch_st)).cloned() {
+                self.pitching_entry_ids.remove(&entry_id);
+                if let Some(e) = self.queue.entries.get_mut(idx) {
+                    e.metadata = Some(pitched.metadata.clone());
+                    e.missing_on_disk = false;
+                }
+                self.deliver_ready_track(entry_id, &title, pitched, trim_r_linear, purpose);
+                return;
+            }
+        }
+
+        // Fast path 2: base 0 st track already in RAM cache!
+        if let Some(base) = self.decoded_cache.get(&path).cloned() {
             if let Some(e) = self.queue.entries.get_mut(idx) {
-                e.metadata = Some(cached.metadata.clone());
+                e.metadata = Some(base.metadata.clone());
                 e.missing_on_disk = false;
             }
-            match purpose {
-                DecodePurpose::PlayNow => {
-                    self.fire_load_and_play_or_wait_tts(entry_id, &title, cached, trim_r_linear);
-                }
-                DecodePurpose::ArmOnly => {
-                    let preroll_l = self.cached_preroll_for_title(&title);
-                    if let Some(eng) = &mut self.engine {
-                        eng.send(AudioCommand::LoadActiveTrack {
-                            track: cached,
-                            trim_r_linear,
-                            preroll_l,
-                        });
-                    }
-                }
-                DecodePurpose::PreloadOnly => {}
+            if pitch_st == 0 {
+                self.pitching_entry_ids.remove(&entry_id);
+                self.deliver_ready_track(entry_id, &title, base, trim_r_linear, purpose);
+            } else {
+                // Zero disk I/O: pitch shift directly from base RAM buffer in background worker.
+                self.request_pitch_shift(entry_id, path, base, pitch_st, purpose);
             }
             return;
         }
@@ -672,6 +779,74 @@ impl LiveAudioApp {
             target_sample_rate: target_sr,
             purpose,
         });
+    }
+
+    fn poll_pitch(&mut self) {
+        while let Ok(resp) = self.pitch_rx.try_recv() {
+            if self.pitching_entry_ids.get(&resp.entry_id) == Some(&resp.semitones) {
+                self.pitching_entry_ids.remove(&resp.entry_id);
+            }
+
+            match resp.result {
+                Ok(track) => {
+                    self.last_error = None;
+                    self.store_pitched_in_cache(
+                        (resp.path.clone(), resp.semitones),
+                        Arc::clone(&track),
+                    );
+
+                    let mut matched_trim_db = 0.0f32;
+                    let mut matched_title = track.metadata.title.clone();
+                    let mut matched_entry_id = resp.entry_id;
+                    let mut is_still_current_same_pitch = false;
+
+                    for (i, entry) in self.queue.entries.iter_mut().enumerate() {
+                        if (entry.id == resp.entry_id || entry.path == resp.path)
+                            && entry.pitch_semitones == resp.semitones
+                        {
+                            entry.metadata = Some(track.metadata.clone());
+                            entry.missing_on_disk = false;
+                            if self.queue.current_index == Some(i) {
+                                is_still_current_same_pitch = true;
+                                matched_trim_db = entry.trim_r_db;
+                                matched_title = entry.title.clone();
+                                matched_entry_id = entry.id;
+                            }
+                        }
+                    }
+
+                    if is_still_current_same_pitch {
+                        let trim_r_linear = db_to_linear(matched_trim_db);
+                        match resp.purpose {
+                            PitchPurpose::PlayNow => {
+                                self.fire_load_and_play_or_wait_tts(
+                                    matched_entry_id,
+                                    &matched_title,
+                                    track,
+                                    trim_r_linear,
+                                );
+                            }
+                            PitchPurpose::ArmOnly => {
+                                if !self.is_actively_playing() {
+                                    let preroll_l = self.cached_preroll_for_title(&matched_title);
+                                    if let Some(eng) = &mut self.engine {
+                                        eng.send(AudioCommand::LoadActiveTrack {
+                                            track,
+                                            trim_r_linear,
+                                            preroll_l,
+                                        });
+                                    }
+                                }
+                            }
+                            PitchPurpose::PreloadOnly => {}
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.last_error = Some(err);
+                }
+            }
+        }
     }
 
     fn store_in_cache(&mut self, path: PathBuf, track: Arc<DecodedTrack>) {
@@ -723,7 +898,9 @@ impl LiveAudioApp {
                     let mut matched_trim_db = 0.0f32;
                     let mut matched_title = meta.title.clone();
                     let mut matched_entry_id = resp.entry_id;
+                    let mut matched_pitch_st = 0i8;
                     let mut is_still_current = false;
+                    let mut preload_pitch_targets: Vec<(u64, i8)> = Vec::new();
 
                     for (i, entry) in self.queue.entries.iter_mut().enumerate() {
                         if entry.id == resp.entry_id || entry.path == resp.path {
@@ -734,6 +911,16 @@ impl LiveAudioApp {
                                 matched_trim_db = entry.trim_r_db;
                                 matched_title = entry.title.clone();
                                 matched_entry_id = entry.id;
+                                matched_pitch_st = entry
+                                    .pitch_semitones
+                                    .clamp(MIN_PITCH_SEMITONES, MAX_PITCH_SEMITONES);
+                            } else if entry.id == resp.entry_id && entry.pitch_semitones != 0 {
+                                preload_pitch_targets.push((
+                                    entry.id,
+                                    entry
+                                        .pitch_semitones
+                                        .clamp(MIN_PITCH_SEMITONES, MAX_PITCH_SEMITONES),
+                                ));
                             }
                         }
                     }
@@ -742,26 +929,48 @@ impl LiveAudioApp {
 
                     if is_still_current {
                         let trim_r_linear = db_to_linear(matched_trim_db);
-                        match resp.purpose {
-                            DecodePurpose::PlayNow => {
-                                self.fire_load_and_play_or_wait_tts(
-                                    matched_entry_id,
-                                    &matched_title,
-                                    track,
-                                    trim_r_linear,
+                        if matched_pitch_st == 0 {
+                            self.deliver_ready_track(
+                                matched_entry_id,
+                                &matched_title,
+                                track,
+                                trim_r_linear,
+                                resp.purpose,
+                            );
+                        } else if let Some(pitched) = self
+                            .pitched_cache
+                            .get(&(resp.path.clone(), matched_pitch_st))
+                            .cloned()
+                        {
+                            self.deliver_ready_track(
+                                matched_entry_id,
+                                &matched_title,
+                                pitched,
+                                trim_r_linear,
+                                resp.purpose,
+                            );
+                        } else {
+                            self.request_pitch_shift(
+                                matched_entry_id,
+                                resp.path.clone(),
+                                track,
+                                matched_pitch_st,
+                                resp.purpose,
+                            );
+                        }
+                    } else {
+                        // Preload path: if the upcoming track has a non-zero pitch saved,
+                        // kick off background pitch shifting now so trigger is < 1 ms!
+                        for (eid, st) in preload_pitch_targets {
+                            if !self.pitched_cache.contains_key(&(resp.path.clone(), st)) {
+                                self.request_pitch_shift(
+                                    eid,
+                                    resp.path.clone(),
+                                    Arc::clone(&track),
+                                    st,
+                                    DecodePurpose::PreloadOnly,
                                 );
                             }
-                            DecodePurpose::ArmOnly => {
-                                let preroll_l = self.cached_preroll_for_title(&matched_title);
-                                if let Some(eng) = &mut self.engine {
-                                    eng.send(AudioCommand::LoadActiveTrack {
-                                        track,
-                                        trim_r_linear,
-                                        preroll_l,
-                                    });
-                                }
-                            }
-                            DecodePurpose::PreloadOnly => {}
                         }
                     }
                 }
@@ -793,13 +1002,22 @@ impl LiveAudioApp {
         if state == TransportState::Stopped {
             self.pending_segue_gap = None;
             self.queue.waiting_for_resume = false;
-            if let Some(eng) = &mut self.engine {
-                // If user already scrubbed to a specific position on the armed track, play from there!
-                let snap = eng.telemetry();
-                if snap.total_frames > 0 && snap.position_frames > 0 && snap.position_frames < snap.total_frames {
-                    self.test_tone = TestToneChannel::Off;
-                    eng.send(AudioCommand::Play);
-                    return;
+            let cur_pitching = self
+                .queue
+                .current_entry()
+                .is_some_and(|e| self.pitching_entry_ids.contains_key(&e.id));
+            if !cur_pitching {
+                if let Some(eng) = &mut self.engine {
+                    // If user already scrubbed to a specific position on the armed track, play from there!
+                    let snap = eng.telemetry();
+                    if snap.total_frames > 0
+                        && snap.position_frames > 0
+                        && snap.position_frames < snap.total_frames
+                    {
+                        self.test_tone = TestToneChannel::Off;
+                        eng.send(AudioCommand::Play);
+                        return;
+                    }
                 }
             }
             if let Some(cur_idx) = self.queue.current_index {
@@ -1269,6 +1487,14 @@ impl LiveAudioApp {
                                 .color(Color32::from_rgb(245, 200, 90)),
                         );
                     }
+                    if !self.pitching_entry_ids.is_empty() {
+                        ui.label(
+                            RichText::new("  ⏳ Ajustando tom (VS)...")
+                                .italics()
+                                .size(12.5)
+                                .color(Color32::from_rgb(110, 210, 255)),
+                        );
+                    }
                 });
 
                 ui.add_space(4.0);
@@ -1508,6 +1734,96 @@ impl LiveAudioApp {
                         self.persist_config();
                     }
                 });
+
+                // Quick Pitch Control for active song's R (VS) channel (adjusted before PLAY).
+                if let Some(cur_idx) = self.queue.current_index {
+                    let cur_pitch = self
+                        .queue
+                        .entries
+                        .get(cur_idx)
+                        .map(|e| e.pitch_semitones)
+                        .unwrap_or(0);
+                    let can_edit_pitch = !self.stage_locked && !is_playing;
+                    let mut new_pitch = cur_pitch;
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Tom VS (R):")
+                                .size(12.5)
+                                .color(Color32::from_gray(190)),
+                        );
+                        ui.add_enabled_ui(can_edit_pitch, |ui| {
+                            if ui
+                                .add_enabled(
+                                    cur_pitch > MIN_PITCH_SEMITONES,
+                                    egui::Button::new(RichText::new("-1").strong())
+                                        .min_size(Vec2::new(36.0, 28.0)),
+                                )
+                                .on_hover_text("Descer 1 semitom no Canal R (antes de dar Play)")
+                                .clicked()
+                            {
+                                new_pitch = (cur_pitch - 1).clamp(MIN_PITCH_SEMITONES, MAX_PITCH_SEMITONES);
+                            }
+
+                            let pitch_label = if cur_pitch > 0 {
+                                format!("+{cur_pitch} st")
+                            } else {
+                                format!("{cur_pitch} st")
+                            };
+                            let pitch_color = if cur_pitch == 0 {
+                                Color32::from_gray(195)
+                            } else {
+                                Color32::from_rgb(100, 210, 255)
+                            };
+                            ui.label(
+                                RichText::new(pitch_label)
+                                    .monospace()
+                                    .strong()
+                                    .size(14.0)
+                                    .color(pitch_color),
+                            );
+
+                            if ui
+                                .add_enabled(
+                                    cur_pitch < MAX_PITCH_SEMITONES,
+                                    egui::Button::new(RichText::new("+1").strong())
+                                        .min_size(Vec2::new(36.0, 28.0)),
+                                )
+                                .on_hover_text("Subir 1 semitom no Canal R (antes de dar Play)")
+                                .clicked()
+                            {
+                                new_pitch = (cur_pitch + 1).clamp(MIN_PITCH_SEMITONES, MAX_PITCH_SEMITONES);
+                            }
+
+                            if cur_pitch != 0
+                                && ui
+                                    .add(
+                                        egui::Button::new("0 st")
+                                            .min_size(Vec2::new(42.0, 28.0)),
+                                    )
+                                    .on_hover_text("Voltar ao tom original (bypass 0% CPU)")
+                                    .clicked()
+                            {
+                                new_pitch = 0;
+                            }
+                        });
+
+                        if is_playing {
+                            ui.label(
+                                RichText::new("(pare para alterar)")
+                                    .size(11.0)
+                                    .color(Color32::from_gray(135)),
+                            );
+                        }
+                    });
+
+                    if new_pitch != cur_pitch {
+                        if let Some(entry) = self.queue.entries.get_mut(cur_idx) {
+                            entry.pitch_semitones = new_pitch;
+                        }
+                        self.dispatch_entry_load(cur_idx, DecodePurpose::ArmOnly);
+                    }
+                }
             });
         }
     }
@@ -1821,6 +2137,7 @@ impl LiveAudioApp {
             let mut move_down_idx: Option<usize> = None;
             let mut remove_idx: Option<usize> = None;
             let mut updated_active_trim_db: Option<f32> = None;
+            let mut updated_pitch_idx: Option<usize> = None;
 
             let current_idx = self.queue.current_index;
             let next_idx = self.queue.next_index();
@@ -2115,6 +2432,28 @@ impl LiveAudioApp {
                                             {
                                                 updated_active_trim_db = Some(entry.trim_r_db);
                                             }
+
+                                            let pitch_enabled =
+                                                !self.stage_locked && !(is_cur && is_playing);
+                                            if ui
+                                                .add_enabled(
+                                                    pitch_enabled,
+                                                    egui::DragValue::new(&mut entry.pitch_semitones)
+                                                        .range(
+                                                            MIN_PITCH_SEMITONES
+                                                                ..=MAX_PITCH_SEMITONES,
+                                                        )
+                                                        .speed(0.15)
+                                                        .prefix("Tom ")
+                                                        .suffix(" st"),
+                                                )
+                                                .on_hover_text(
+                                                    "Ajuste de tom por música (-6 a +6 semitons no Canal R, salvo no setlist .json)",
+                                                )
+                                                .changed()
+                                            {
+                                                updated_pitch_idx = Some(idx);
+                                            }
                                         },
                                     );
                                 });
@@ -2144,6 +2483,13 @@ impl LiveAudioApp {
             if let Some(trim_db) = updated_active_trim_db {
                 if let Some(eng) = &mut self.engine {
                     eng.send(AudioCommand::SetTrackTrimR(db_to_linear(trim_db)));
+                }
+            }
+            if let Some(idx) = updated_pitch_idx {
+                if self.queue.current_index == Some(idx) && !is_playing {
+                    self.dispatch_entry_load(idx, DecodePurpose::ArmOnly);
+                } else if self.queue.next_index() == Some(idx) {
+                    self.dispatch_entry_load(idx, DecodePurpose::PreloadOnly);
                 }
             }
             if let Some(idx) = clicked_row {
@@ -2198,6 +2544,7 @@ impl eframe::App for LiveAudioApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_ipc(ctx);
         self.poll_decoder();
+        self.poll_pitch();
         self.poll_tts();
 
         // Keep 60 FPS meter & clock refresh while audio engine is alive.

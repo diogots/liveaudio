@@ -12,6 +12,7 @@ pub mod wma_mf;
 use crate::audio::{DecodedTrack, TrackMetadata};
 use rubato::{FftFixedIn, Resampler};
 use std::path::Path;
+use std::sync::Arc;
 
 /// Raw decoded planar stereo buffer before resampling.
 pub struct RawDecodedAudio {
@@ -152,12 +153,13 @@ pub fn decode_audio_file(path: &Path, target_sample_rate: u32) -> Result<Decoded
             original_channels: raw.original_channels,
             duration_sec,
             trimmed_duration_sec,
+            pitch_semitones: 0,
             is_lossy: raw.is_lossy,
             was_resampled,
             is_mono_warning,
         },
-        left,
-        right,
+        left: Arc::new(left),
+        right: Arc::new(right),
         trimmed_end_frame,
     })
 }
