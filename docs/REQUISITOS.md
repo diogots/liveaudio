@@ -10,7 +10,7 @@
 **Convenção de Prioridades (MoSCoW):**
 - **Must**: Obrigatório para estabilidade e operação segura em show.
 - **Should**: Muito desejável para agilidade e ergonomia de palco.
-- **Could**: Planejado para evoluções futuras (`v1.2` / `v2.0`).
+- **Could**: Planejado para evoluções futuras (`v1.4` / `v2.0`).
 
 ---
 
@@ -82,7 +82,7 @@ Estas regras têm prioridade máxima sobre qualquer conveniência de interface:
 | :--- | :--- | :---: | :--- |
 | **RF-15** | **Atalhos completos de teclado para operação sem mouse**: `Espaço` = Play/Stop, `Esc`/`F12` = Panic Stop, `H`/`P` = Esperar/Retomar, `←`/`→` = Transporte Anterior/Próxima, `↑`/`↓` = Deslizar playlist, `PageUp`/`PageDown` = Deslizar 5 faixas, `End` = Última música, `Home` = Voltar à ativa no topo (2º toque: 1ª faixa), `Enter` = Tocar/Enfileirar selecionada (RN-02), `M` / `Shift+M` = Mute L / R, `Ctrl+F` = Buscar, `F11` = Tela cheia da janela de vídeo. | **Must** | Todos os fluxos de palco operáveis 100% no teclado, inclusive com o foco na janela de vídeo sobreposta; atalhos globais não disparam durante digitação (exceto `↑`/`↓`/`End`/`Enter`/`Esc` integrados à caixa de busca). |
 | **RF-16** | **Interface 50/50 otimizada para Touchscreen e palco**: tema escuro de alto contraste, coluna esquerda (Execução/Soundcheck/Mixer) e direita (Lista de Execução), tipografia grande e botões com alvo mínimo `>= 52 px`. | **Must** | Todas as ações essenciais de show são operáveis confortavelmente em touchscreen ou teclado com leitura clara sob luz de palco. |
-| **RF-23** | **Trava de Palco (*Stage Lock*)**: alternador `Travar Palco` / `Palco Travado` na barra superior. | **Should** | Quando travado, bloqueia troca de dispositivo, abertura de setlist, reordenação/remoção, trim VS e opções de automação (silêncio, TTS, intervalo), evitando toques acidentais. |
+| **RF-23** | **Trava de Palco (*Stage Lock*)**: alternador `Travar Palco` / `Palco Travado` na barra superior. | **Should** | Quando travado, bloqueia troca de dispositivo, abertura de setlist, reordenação/remoção, trim VS, tom e opções de automação (silêncio, TTS, intervalo e vídeo), evitando toques acidentais. |
 | **RF-27** | **Auto-scroll automático da setlist (faixa ativa no topo) e navegação visual por cursor**: rolagem acompanha automaticamente o avanço das músicas mantendo a faixa em execução no topo (sem excluir as anteriores), com borda ciano de destaque ao navegar via teclado. | **Must** | Ao avançar de música (inclusive nas últimas faixas da lista), a música ativa sobe automaticamente ao topo da área visível; músicas anteriores continuam acessíveis acima via `↑` ou rolagem; `End` leva ao fim sem espaço vazio desperdiçado. |
 
 ### 2.5 Segurança, Telemetria e Resiliência
@@ -104,8 +104,8 @@ Estas regras têm prioridade máxima sobre qualquer conveniência de interface:
 | **RNF-04** | **Qualidade de Áudio e Decodificação** | Decodificação nativa multi-formato e pipeline interno `f32`. | Decodificar `WAV`/`FLAC`/`MP3`/`M4A`/`OGG` (`symphonia`) e **`WMA`** nativamente via **Windows Media Foundation** (`MFSourceReader`) em thread de background, reamostrando para a taxa nativa da saída (`rubato` FFT) sem travar a UI ou o áudio. |
 | **RNF-05** | **Isolamento L/R** | Separação absoluta entre canais de saída (música, soundcheck e pré-roll TTS). | Crosstalk digital de software rigorosamente `0.0` (`-∞ dBFS`) entre L e R, validado por testes automatizados. |
 | **RNF-06** | **Usabilidade em Palco** | Legibilidade, ergonomia Touchscreen e consistência de renderização. | Modo escuro de alto contraste (WCAG AA+), botões primários `>= 52 px`, atualização suave a `60 FPS` e zero caracteres Unicode sem glifo na fonte embutida do `egui`. |
-| **RNF-07** | **Prevenção de Interrupções do SO** | Impedir economia de energia durante o show. | Invocar `SetThreadExecutionState` (`ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED`) enquanto o app estiver aberto. |
-| **RNF-08** | **Persistência Segura e Retrocompatível** | Evitar corrupção de setlists e configurações ao salvar ou atualizar versão. | Escrita atômica (`.json.tmp` + rename) para setlists e `%LOCALAPPDATA%\LiveAudio\config.json`, com `#[serde(default)]` garantindo retrocompatibilidade total entre versões (`v1.0.x` → `v1.1.x`). |
+| **RNF-07** | **Prevenção de Interrupções do SO** | Impedir economia de energia durante o show. | Invocar `SetThreadExecutionState` (`ES_CONTINUOUS \| ES_SYSTEM_REQUIRED \| ES_DISPLAY_REQUIRED`) enquanto o app estiver aberto. |
+| **RNF-08** | **Persistência Segura e Retrocompatível** | Evitar corrupção de setlists e configurações ao salvar ou atualizar versão. | Escrita atômica (`.json.tmp` + rename) para setlists e `%LOCALAPPDATA%\LiveAudio\config.json`, com `#[serde(default)]` garantindo retrocompatibilidade total entre versões (`v1.0.x` → `v1.3.x`). |
 | **RNF-09** | **Portabilidade / Distribuição** | Instalação zero no PC de palco. | Executável único nativo Windows x64 (`liveaudio.exe`, `< 20 MB`, atual `~8,65 MB`), sem runtime Python/JVM/Node.js e sem necessidade de internet. |
 | **RNF-10** | **Manutenibilidade** | Arquitetura modular desacoplada. | Separação limpa entre `audio` (`dsp`, `engine`, `pitch`), `decoder` (`symphonia_dec`, `wma_mf`), `video`, `tts`, `setlist`, `ipc`, `config` e `ui_widgets`, com suíte automatizada (`25/25` testes sem warnings). |
 | **RNF-11** | **Isolamento e Baixo Custo de Workers (Silêncio & TTS)** | Execução de análises e síntese fora da thread RT e sem bloquear o decode. | Varredura de `10 s` de silêncio final no canal R em `< 5 ms` (medido `~1,2 ms` em `--release`); síntese TTS em thread dedicada (`liveaudio-tts-worker`) com *warm-up* assíncrono no startup (`~27–41 ms`/faixa após aquecido) e `0%` de carga extra no callback WASAPI. |
@@ -119,13 +119,13 @@ Estas regras têm prioridade máxima sobre qualquer conveniência de interface:
 
 ---
 
-## 4. Evoluções Futuras (Backlog — v1.2 / v2.0)
+## 4. Evoluções Futuras (Backlog — v1.4 / v2.0)
 
 | ID | Funcionalidade Futura | Versão Alvo |
 | :--- | :--- | :---: |
-| **FUT-01** | Mapeamento de pedal / controlador **MIDI USB** (`midir`) para Play, Stop, Próxima, Esperar e Panic | `v1.2` |
-| **FUT-02** | Suporte a **2 arquivos separados por música** (`click.wav` → L, `vs.wav` → R) | `v1.2` |
-| **FUT-03** | **Marcadores de seção, loop e jump ao vivo** quantizado por compasso | `v1.3` |
+| **FUT-01** | Mapeamento de pedal / controlador **MIDI USB** (`midir`) para Play, Stop, Próxima, Esperar e Panic | `v1.4` |
+| **FUT-02** | Suporte a **2 arquivos separados por música** (`click.wav` → L, `vs.wav` → R) | `v1.4` |
+| **FUT-03** | **Marcadores de seção, loop e jump ao vivo** quantizado por compasso | `v1.5` |
 | **FUT-04** | **Metrônomo interno por BPM** + suporte a **4+ canais via ASIO** (multitrack) | `v2.0` |
 | **FUT-05** | Controle remoto via tablet/celular na rede local (**OSC / HTTP local**) | `v2.0` |
 
