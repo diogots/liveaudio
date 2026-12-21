@@ -37,7 +37,13 @@ pub fn decode_via_symphonia(path: &Path) -> Result<RawDecodedAudio, String> {
     let track = format
         .tracks()
         .iter()
-        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL && t.codec_params.sample_rate.is_some())
+        .or_else(|| {
+            format
+                .tracks()
+                .iter()
+                .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        })
         .ok_or_else(|| "Nenhuma trilha de áudio encontrada no arquivo.".to_string())?;
 
     let track_id = track.id;

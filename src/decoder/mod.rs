@@ -320,6 +320,69 @@ mod tests {
     }
 
     #[test]
+    fn test_decode_mp4_audio_with_h264_video_stream() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let path = std::env::temp_dir().join("liveaudio_test_av_48k.mp4");
+        let filter = "sine=frequency=440:sample_rate=48000:duration=1[l];\
+                      sine=frequency=880:sample_rate=48000:duration=1[r];\
+                      [l][r]amerge=inputs=2[aout]";
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=320x180:r=24:d=1",
+                "-filter_complex",
+                filter,
+                "-map",
+                "0:v:0",
+                "-map",
+                "[aout]",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+            ])
+            .arg(&path)
+            .status()
+            .expect("failed to execute ffmpeg");
+        assert!(status.success(), "ffmpeg failed generating mp4 fixture");
+
+        let decoded = decode_audio_file(&path, 48_000)
+            .unwrap_or_else(|e| panic!("decode_audio_file failed for mp4: {e}"));
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(decoded.metadata.sample_rate, 48_000);
+        assert_eq!(decoded.metadata.original_channels, 2);
+        assert!(decoded.metadata.is_lossy);
+        assert!(decoded.metadata.duration_sec > 0.85 && decoded.metadata.duration_sec < 1.25);
+
+        let zc_mid = |buf: &[f32]| -> usize {
+            let start = buf.len() / 4;
+            let end = (buf.len() * 3) / 4;
+            buf[start..end]
+                .windows(2)
+                .filter(|w| (w[0] >= 0.0 && w[1] < 0.0) || (w[0] < 0.0 && w[1] >= 0.0))
+                .count()
+        };
+        let ratio = zc_mid(&decoded.right) as f32 / (zc_mid(&decoded.left) as f32).max(1.0);
+        assert!(
+            ratio > 1.9 && ratio < 2.1,
+            "mp4: expected R/L frequency ratio ~2.0 (880/440 Hz), got {ratio:.2}"
+        );
+    }
+
+    #[test]
     fn test_trailing_silence_detection_trims_tail_with_safety_margin() {
         let sr = 48_000u32;
         // 5 s of musical signal (-12 dBFS sine) + 10 s of faint MP3 noise floor (-60 dBFS).

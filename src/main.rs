@@ -17,6 +17,7 @@ mod ipc;
 mod setlist;
 mod tts;
 mod ui_widgets;
+mod video;
 
 use crate::audio::engine::{list_output_devices, set_show_awake_guard, AudioEngine};
 use crate::audio::pitch::{
@@ -35,6 +36,7 @@ use crate::ui_widgets::{
     draw_seek_scrubber, draw_vu_meter, generate_app_icon, paint_icon, vector_icon_button,
     vector_text_button, IconKind,
 };
+use crate::video::VideoPlayer;
 use eframe::egui::{self, Color32, RichText, Vec2};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -106,6 +108,15 @@ struct LiveAudioApp {
     trim_trailing_silence: bool,
     tts_preroll_enabled: bool,
     inter_song_gap_sec: f32,
+    show_video_window: bool,
+    video_window_pos: Option<[f32; 2]>,
+    video_window_size: Option<[f32; 2]>,
+    video_window_fullscreen: bool,
+    video_player: VideoPlayer,
+    video_texture: Option<egui::TextureHandle>,
+    video_window_open: bool,
+    video_dismissed_entry_id: Option<u64>,
+    video_segue_keep_alive_until: Option<Instant>,
 
     queue: ShowQueue,
     setlist_search: String,
@@ -207,6 +218,15 @@ impl LiveAudioApp {
             trim_trailing_silence: saved_cfg.trim_trailing_silence,
             tts_preroll_enabled: saved_cfg.tts_preroll_enabled,
             inter_song_gap_sec: saved_cfg.inter_song_gap_sec.clamp(0.0, 30.0),
+            show_video_window: saved_cfg.show_video_window,
+            video_window_pos: saved_cfg.video_window_pos,
+            video_window_size: saved_cfg.video_window_size,
+            video_window_fullscreen: saved_cfg.video_window_fullscreen,
+            video_player: VideoPlayer::new(),
+            video_texture: None,
+            video_window_open: false,
+            video_dismissed_entry_id: None,
+            video_segue_keep_alive_until: None,
             queue,
             setlist_search: String::new(),
             focus_search_requested: false,
@@ -280,6 +300,10 @@ impl LiveAudioApp {
             trim_trailing_silence: self.trim_trailing_silence,
             tts_preroll_enabled: self.tts_preroll_enabled,
             inter_song_gap_sec: self.inter_song_gap_sec.clamp(0.0, 30.0),
+            show_video_window: self.show_video_window,
+            video_window_pos: self.video_window_pos,
+            video_window_size: self.video_window_size,
+            video_window_fullscreen: self.video_window_fullscreen,
         }
         .save();
     }
@@ -1024,6 +1048,7 @@ impl LiveAudioApp {
                 self.execute_queue_action(QueueAction::LoadAndPlay(cur_idx));
             }
         } else if let Some(eng) = &mut self.engine {
+            self.video_segue_keep_alive_until = None;
             self.pending_tts_play = None;
             eng.send(AudioCommand::Stop);
         }
@@ -1084,6 +1109,7 @@ impl LiveAudioApp {
         let is_playing = state != TransportState::Stopped;
 
         if panic {
+            self.video_segue_keep_alive_until = None;
             self.pending_segue_gap = None;
             self.pending_tts_play = None;
             self.test_tone = TestToneChannel::Off;
@@ -1559,6 +1585,7 @@ impl LiveAudioApp {
                         .clicked()
                         && self.debounce_ok()
                     {
+                        self.video_segue_keep_alive_until = None;
                         self.pending_segue_gap = None;
                         self.pending_tts_play = None;
                         if let Some(eng) = &mut self.engine {
@@ -1596,6 +1623,7 @@ impl LiveAudioApp {
                     .min_size(Vec2::new(w0, 54.0))
                     .fill(Color32::from_rgb(195, 35, 35));
                     if cols[0].add(panic_btn).clicked() {
+                        self.video_segue_keep_alive_until = None;
                         self.pending_segue_gap = None;
                         self.pending_tts_play = None;
                         self.test_tone = TestToneChannel::Off;
@@ -1878,7 +1906,10 @@ impl LiveAudioApp {
                 .clicked()
                 {
                     if let Some(files) = rfd::FileDialog::new()
-                        .add_filter("Áudio VS", &["wav", "flac", "mp3", "wma", "m4a", "ogg"])
+                        .add_filter(
+                            "Áudio / Vídeo VS",
+                            &["wav", "flac", "mp3", "wma", "m4a", "ogg", "mp4", "m4v"],
+                        )
                         .pick_files()
                     {
                         self.handle_incoming_files(files);
@@ -2008,6 +2039,15 @@ impl LiveAudioApp {
                         }
                         self.persist_config();
                     }
+
+                    let prev_vid = self.show_video_window;
+                    ui.checkbox(&mut self.show_video_window, "Exibir vídeo (MP4)")
+                        .on_hover_text(
+                            "Abre janela separada sobreposta com o vídeo (máx. 720p) sincronizado ao áudio quando uma faixa .mp4 inicia e fecha automaticamente ao terminar.",
+                        );
+                    if self.show_video_window != prev_vid {
+                        self.persist_config();
+                    }
                 });
             });
 
@@ -2133,6 +2173,7 @@ impl LiveAudioApp {
 
             let mut clicked_row: Option<usize> = None;
             let mut cycle_behavior_idx: Option<usize> = None;
+            let mut cycle_video_idx: Option<usize> = None;
             let mut move_up_idx: Option<usize> = None;
             let mut move_down_idx: Option<usize> = None;
             let mut remove_idx: Option<usize> = None;
@@ -2367,6 +2408,57 @@ impl LiveAudioApp {
                                             {
                                                 cycle_behavior_idx = Some(idx);
                                             }
+
+                                            // Per-song MP4 video window override toggle (only shown on .mp4/.m4v entries).
+                                            if entry.is_video_file() {
+                                                let eff_vid = entry
+                                                    .effective_video_window(self.show_video_window);
+                                                let vid_override = entry.video_window.is_some();
+                                                let (vid_lbl, vid_fill, vid_tip) = if eff_vid {
+                                                    (
+                                                        "VID",
+                                                        if vid_override {
+                                                            Color32::from_rgb(30, 125, 175)
+                                                        } else {
+                                                            Color32::from_rgb(38, 72, 96)
+                                                        },
+                                                        if vid_override {
+                                                            "Janela de vídeo: FORÇAR LIGADA nesta música (clique para alternar)"
+                                                        } else {
+                                                            "Janela de vídeo: LIGADA (padrão global — clique para alternar)"
+                                                        },
+                                                    )
+                                                } else {
+                                                    (
+                                                        "SEM VID",
+                                                        if vid_override {
+                                                            Color32::from_rgb(130, 72, 42)
+                                                        } else {
+                                                            Color32::from_rgb(52, 54, 62)
+                                                        },
+                                                        if vid_override {
+                                                            "Janela de vídeo: FORÇAR DESLIGADA nesta música (clique para alternar)"
+                                                        } else {
+                                                            "Janela de vídeo: DESLIGADA (padrão global — clique para alternar)"
+                                                        },
+                                                    )
+                                                };
+                                                let vid_btn = egui::Button::new(
+                                                    RichText::new(vid_lbl)
+                                                        .strong()
+                                                        .size(10.5)
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(vid_fill)
+                                                .min_size(Vec2::new(48.0, 32.0));
+                                                if ui
+                                                    .add_enabled(can_edit, vid_btn)
+                                                    .on_hover_text(vid_tip)
+                                                    .clicked()
+                                                {
+                                                    cycle_video_idx = Some(idx);
+                                                }
+                                            }
                                         },
                                     );
                                 });
@@ -2502,6 +2594,9 @@ impl LiveAudioApp {
             if let Some(idx) = cycle_behavior_idx {
                 self.queue.cycle_entry_end_behavior(idx);
             }
+            if let Some(idx) = cycle_video_idx {
+                self.queue.cycle_entry_video_window(idx);
+            }
             if let Some(idx) = move_up_idx {
                 self.queue.move_up(idx);
                 if let Some(next_i) = self.queue.next_index() {
@@ -2524,10 +2619,249 @@ impl LiveAudioApp {
             }
         });
     }
+    /// Manage the secondary overlay video window (`eframe` Multi-Viewport) synchronized
+    /// to the WASAPI audio master clock:
+    /// - Opens automatically (AlwaysOnTop) when an `.mp4` with video enabled starts playing.
+    /// - Seamlessly swaps streams between two consecutive `.mp4` tracks in Segue (zero flicker).
+    /// - Closes automatically on Stop, PanicStop, StopAtEnd, Hold, Inter-Song Gap, or non-video track.
+    /// - Manual `X` close dismisses only the video for the current play without stopping PA audio.
+    /// - Stage shortcuts (`Space`, `Esc`/`F12`, `H`/`P`, `M`, `←`/`→`, plus `F11` fullscreen) work
+    ///   even while the overlay video window has focus.
+    fn update_and_render_video_window(
+        &mut self,
+        ctx: &egui::Context,
+        snap: Option<crate::audio::TelemetrySnapshot>,
+        transport_state: TransportState,
+        is_playing: bool,
+    ) {
+        let video_vp_id = egui::ViewportId::from_hash_of("liveaudio_video_window");
+
+        // Clear Segue keep-alive once the next song is actively playing or timeout elapsed.
+        if is_playing {
+            self.video_segue_keep_alive_until = None;
+        } else if self
+            .video_segue_keep_alive_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.video_segue_keep_alive_until = None;
+        }
+        let keep_alive = self.video_segue_keep_alive_until.is_some();
+
+        // Reset manual video dismissal once playback stops cleanly or active track changes.
+        let cur_entry_info = self.queue.current_entry().map(|e| {
+            (
+                e.id,
+                e.path.clone(),
+                e.title.clone(),
+                e.effective_video_window(self.show_video_window),
+            )
+        });
+        if !is_playing && self.pending_tts_play.is_none() && !keep_alive {
+            self.video_dismissed_entry_id = None;
+        } else if let Some((eid, _, _, _)) = &cur_entry_info {
+            if self.video_dismissed_entry_id.is_some_and(|d| d != *eid) {
+                self.video_dismissed_entry_id = None;
+            }
+        }
+
+        let active_video_target = cur_entry_info.and_then(|(eid, path, title, vid_enabled)| {
+            let active_transport = is_playing || self.pending_tts_play.is_some() || keep_alive;
+            if vid_enabled
+                && active_transport
+                && self.pending_segue_gap.is_none()
+                && self.video_dismissed_entry_id != Some(eid)
+            {
+                Some((eid, path, title))
+            } else {
+                None
+            }
+        });
+
+        let Some((cur_eid, video_path, video_title)) = active_video_target else {
+            if self.video_window_open {
+                ctx.send_viewport_cmd_to(video_vp_id, egui::ViewportCommand::Close);
+                self.video_window_open = false;
+                self.video_texture = None;
+                self.video_player.close();
+                self.persist_config();
+            } else if self.video_player.active_path().is_some() {
+                self.video_player.close();
+            }
+            return;
+        };
+
+        // Publish WASAPI master clock lock-free to the background video worker.
+        if let Some(s) = snap {
+            let sr = s.sample_rate.max(1) as u64;
+            let pos_us = s.position_frames.saturating_mul(1_000_000) / sr;
+            self.video_player.update_audio_clock(pos_us, is_playing);
+        } else {
+            self.video_player.update_audio_clock(0, false);
+        }
+
+        // Open (or seamlessly switch to) the target MP4 without closing the OS window.
+        self.video_player.open(video_path);
+
+        // Upload newest decoded frame (24–30 Hz only when a new frame arrives) to shared GPU texture.
+        if let Some(frame) = self.video_player.take_latest_frame() {
+            let img = egui::ColorImage::from_rgba_unmultiplied(
+                [frame.width, frame.height],
+                &frame.rgba,
+            );
+            if let Some(tex) = &mut self.video_texture {
+                tex.set(img, egui::TextureOptions::LINEAR);
+            } else {
+                self.video_texture = Some(ctx.load_texture(
+                    "liveaudio_video_frame",
+                    img,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
+
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title(format!("LiveAudio Vídeo — {video_title}"))
+            .with_always_on_top()
+            .with_inner_size(self.video_window_size.unwrap_or([960.0, 540.0]))
+            .with_min_inner_size([480.0, 270.0])
+            .with_icon(Arc::new(generate_app_icon()));
+        if let Some([px, py]) = self.video_window_pos {
+            builder = builder.with_position([px, py]);
+        }
+        if self.video_window_fullscreen {
+            builder = builder.with_fullscreen(true);
+        }
+
+        let mut manually_closed = false;
+        let mut toggled_fullscreen = false;
+        let mut geom_changed = false;
+
+        self.video_window_open = true;
+        ctx.show_viewport_immediate(video_vp_id, builder, |video_ctx, _class| {
+            // Forward all stage shortcuts (Space, Esc/F12 Panic, H Hold, M Mute, Left/Right)
+            // even while the overlay video window has focus!
+            self.handle_shortcuts(video_ctx, transport_state);
+
+            let (close_req, f11_pressed, outer_rect, inner_rect, is_fs) = video_ctx.input(|i| {
+                (
+                    i.viewport().close_requested(),
+                    i.key_pressed(egui::Key::F11),
+                    i.viewport().outer_rect,
+                    i.viewport().inner_rect,
+                    i.viewport().fullscreen.unwrap_or(self.video_window_fullscreen),
+                )
+            });
+
+            if close_req {
+                manually_closed = true;
+            }
+            if f11_pressed {
+                self.video_window_fullscreen = !is_fs;
+                toggled_fullscreen = true;
+                video_ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                    self.video_window_fullscreen,
+                ));
+            }
+            if !is_fs {
+                if let Some(or) = outer_rect {
+                    let pos = [or.min.x, or.min.y];
+                    if self.video_window_pos != Some(pos) {
+                        self.video_window_pos = Some(pos);
+                        geom_changed = true;
+                    }
+                }
+                if let Some(ir) = inner_rect {
+                    let sz = [ir.width().max(480.0), ir.height().max(270.0)];
+                    if self.video_window_size != Some(sz) {
+                        self.video_window_size = Some(sz);
+                        geom_changed = true;
+                    }
+                }
+            }
+
+            let vid_err = self.video_player.last_error();
+
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(Color32::BLACK))
+                .show(video_ctx, |ui| {
+                    let avail = ui.available_size();
+                    if let Some(tex) = &self.video_texture {
+                        let tex_size = tex.size_vec2();
+                        let aspect = (tex_size.x / tex_size.y.max(1.0)).max(0.1);
+                        let fit_w = avail.x.min(avail.y * aspect);
+                        let fit_h = fit_w / aspect;
+                        let draw_size = Vec2::new(fit_w.max(1.0), fit_h.max(1.0));
+                        let rect = egui::Rect::from_center_size(
+                            ui.max_rect().center(),
+                            draw_size,
+                        );
+                        ui.put(
+                            rect,
+                            egui::Image::from_texture((tex.id(), draw_size)),
+                        );
+                    } else if let Some(err) = vid_err {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Vídeo indisponível (áudio segue normal):\n{err}"
+                                ))
+                                .size(15.0)
+                                .color(Color32::from_rgb(245, 190, 90)),
+                            );
+                        });
+                    } else {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(
+                                RichText::new(&video_title)
+                                    .strong()
+                                    .size(22.0)
+                                    .color(Color32::from_gray(200)),
+                            );
+                        });
+                    }
+
+                    // Subtle bottom hint bar visible only when pointer hovers over the video window.
+                    if ui.rect_contains_pointer(ui.max_rect()) {
+                        let bar_h = 26.0;
+                        let bar_rect = egui::Rect::from_min_max(
+                            egui::pos2(ui.max_rect().min.x, ui.max_rect().max.y - bar_h),
+                            ui.max_rect().max,
+                        );
+                        ui.painter().rect_filled(
+                            bar_rect,
+                            0.0,
+                            Color32::from_rgba_unmultiplied(0, 0, 0, 175),
+                        );
+                        ui.painter().text(
+                            bar_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "F11: Tela cheia • Espaço: Stop • Esc/F12: Panic Stop • H: Esperar • X: Ocultar só o vídeo",
+                            egui::FontId::proportional(12.0),
+                            Color32::from_gray(215),
+                        );
+                    }
+                });
+        });
+
+        if toggled_fullscreen {
+            self.persist_config();
+        }
+        if manually_closed {
+            // Closing the video window manually NEVER stops the audio in the PA!
+            self.video_dismissed_entry_id = Some(cur_eid);
+            self.video_window_open = false;
+            self.video_texture = None;
+            self.video_player.close();
+            if geom_changed {
+                self.persist_config();
+            }
+        }
+    }
 }
 
 impl Drop for LiveAudioApp {
     fn drop(&mut self) {
+        self.video_player.close();
         self.persist_config();
         set_show_awake_guard(false);
     }
@@ -2583,6 +2917,20 @@ impl eframe::App for LiveAudioApp {
                             });
                         }
                     }
+                    QueueAction::LoadAndPlay(next_idx) => {
+                        // If transitioning immediately between two MP4s with video enabled,
+                        // keep the video window alive across the 1-frame handoff (zero flicker!).
+                        let next_has_video = self
+                            .queue
+                            .entries
+                            .get(next_idx)
+                            .is_some_and(|e| e.effective_video_window(self.show_video_window));
+                        if next_has_video && self.video_window_open {
+                            self.video_segue_keep_alive_until =
+                                Some(Instant::now() + Duration::from_millis(700));
+                        }
+                        self.execute_queue_action(QueueAction::LoadAndPlay(next_idx));
+                    }
                     other => self.execute_queue_action(other),
                 }
             }
@@ -2623,6 +2971,9 @@ impl eframe::App for LiveAudioApp {
                 self.render_right_setlist_column(&mut cols[1], is_playing);
             });
         });
+
+        // Secondary overlay video window for .mp4 lyric playback (synced to WASAPI master clock).
+        self.update_and_render_video_window(ctx, snap, transport_state, is_playing);
     }
 }
 

@@ -26,6 +26,14 @@ pub struct AppConfig {
     pub tts_preroll_enabled: bool,
     #[serde(default)]
     pub inter_song_gap_sec: f32,
+    #[serde(default = "default_true")]
+    pub show_video_window: bool,
+    #[serde(default)]
+    pub video_window_pos: Option<[f32; 2]>,
+    #[serde(default)]
+    pub video_window_size: Option<[f32; 2]>,
+    #[serde(default)]
+    pub video_window_fullscreen: bool,
 }
 
 impl Default for AppConfig {
@@ -41,6 +49,10 @@ impl Default for AppConfig {
             trim_trailing_silence: true,
             tts_preroll_enabled: true,
             inter_song_gap_sec: 0.0,
+            show_video_window: true,
+            video_window_pos: None,
+            video_window_size: None,
+            video_window_fullscreen: false,
         }
     }
 }

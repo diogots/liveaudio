@@ -27,6 +27,9 @@ pub struct SetlistEntry {
     pub pitch_semitones: i8,
     /// Optional per-song override for EndBehavior; falls back to setlist default if None.
     pub end_behavior: Option<EndBehavior>,
+    /// Optional per-song override for MP4 video window (`None` = inherit global, `Some(true/false)` = override).
+    #[serde(default)]
+    pub video_window: Option<bool>,
     /// Cached metadata populated once decoded.
     #[serde(skip)]
     pub metadata: Option<TrackMetadata>,
@@ -73,6 +76,20 @@ impl SetlistEntry {
         normalized_query
             .split_whitespace()
             .all(|token| haystack_title.contains(token) || haystack_file.contains(token))
+    }
+
+    /// Returns true if this entry points to a supported video container (`.mp4` / `.m4v`).
+    pub fn is_video_file(&self) -> bool {
+        self.path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| matches!(s.to_ascii_lowercase().as_str(), "mp4" | "m4v"))
+            .unwrap_or(false)
+    }
+
+    /// Effective video window policy for this entry (only true for video files).
+    pub fn effective_video_window(&self, global_default: bool) -> bool {
+        self.is_video_file() && self.video_window.unwrap_or(global_default)
     }
 }
 
@@ -144,6 +161,7 @@ impl ShowQueue {
             trim_r_db: 0.0,
             pitch_semitones: 0,
             end_behavior: None,
+            video_window: None,
             metadata: None,
             missing_on_disk,
         }
@@ -309,6 +327,17 @@ impl ShowQueue {
                 None => Some(EndBehavior::StopAtEnd),
                 Some(EndBehavior::StopAtEnd) => Some(EndBehavior::Segue),
                 Some(EndBehavior::Segue) => None,
+            };
+        }
+    }
+
+    /// Cycle per-song MP4 video window override: Inherit -> Force ON -> Force OFF -> Inherit.
+    pub fn cycle_entry_video_window(&mut self, idx: usize) {
+        if let Some(entry) = self.entries.get_mut(idx) {
+            entry.video_window = match entry.video_window {
+                None => Some(true),
+                Some(true) => Some(false),
+                Some(false) => None,
             };
         }
     }
@@ -546,10 +575,19 @@ mod tests {
         let mut q = ShowQueue::default();
         q.name = "Show Sábado".to_string();
         q.default_end_behavior = EndBehavior::Segue;
-        q.add_files(vec![PathBuf::from("track1.mp3"), PathBuf::from("track2.wma")], false);
+        q.add_files(vec![PathBuf::from("track1.mp3"), PathBuf::from("track2.mp4")], false);
         q.entries[0].trim_r_db = -2.5;
         q.entries[0].pitch_semitones = -2;
         q.entries[1].pitch_semitones = 3;
+        q.entries[1].video_window = Some(false);
+
+        assert!(!q.entries[0].is_video_file());
+        assert!(q.entries[1].is_video_file());
+        assert!(!q.entries[1].effective_video_window(true));
+        q.entries[1].video_window = None;
+        assert!(q.entries[1].effective_video_window(true));
+        assert!(!q.entries[1].effective_video_window(false));
+        q.entries[1].video_window = Some(false);
 
         let path = std::env::temp_dir().join("liveaudio_setlist_test.json");
         q.save_to_file(&path).expect("save setlist");
@@ -566,8 +604,9 @@ mod tests {
         assert_eq!(loaded.entries[0].trim_r_db, -2.5);
         assert_eq!(loaded.entries[0].pitch_semitones, -2);
         assert_eq!(loaded.entries[1].pitch_semitones, 3);
+        assert_eq!(loaded.entries[1].video_window, Some(false));
 
-        // Backwards compatibility: legacy v1.0/v1.1 JSON without `pitch_semitones` defaults to 0.
+        // Backwards compatibility: legacy v1.0/v1.1 JSON without `pitch_semitones` or `video_window`.
         let legacy_json = r#"{
             "version": 1,
             "name": "Legacy",
@@ -576,6 +615,7 @@ mod tests {
         }"#;
         let parsed: SetlistFile = serde_json::from_str(legacy_json).expect("legacy json must parse");
         assert_eq!(parsed.entries[0].pitch_semitones, 0);
+        assert_eq!(parsed.entries[0].video_window, None);
     }
 
     #[test]
