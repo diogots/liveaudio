@@ -186,6 +186,15 @@ cargo build --release
 
 ---
 
+## 🎸 Origem do Projeto & Créditos
+
+O **LiveAudio** nasceu de uma demanda real de palco e é validado continuamente em produção, **show a show**:
+
+- **Ideia inicial e desenvolvimento:** **Prof. Me. Diogo Tavares**, unindo a experiência como professor de Desenvolvimento de Software, Sistemas de Informação e Ciência da Computação à vivência como cantor e músico profissional no **José & Diogo – Explosões Sertanejas**.
+- **Testes, QA e ideias de novas features:** **Djoan Daniel Santos**, analista de infraestrutura e baixista profissional no **José & Diogo – Explosões Sertanejas**.
+
+---
+
 ## ⚖️ Licenciamento Dual (GPLv3 + Comercial)
 
 Copyright © 2026 **Diogo Tavares**.
