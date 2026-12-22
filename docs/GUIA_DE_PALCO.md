@@ -1,4 +1,4 @@
-# Guia Rápido de Palco & Soundcheck — LiveAudio v1.3.0
+# Guia Rápido de Palco & Soundcheck — LiveAudio v1.4.0
 
 Manual prático para preparar o notebook Windows, conferir o isolamento **L (Click) / R (VS)** na passagem de som e operar o show 100% pelo teclado ou touchscreen com máxima segurança.
 
@@ -31,6 +31,7 @@ Manual prático para preparar o notebook Windows, conferir o isolamento **L (Cli
 ## 3. Checklist de Soundcheck (2 Minutos Antes do Show)
 
 1. Abra o `liveaudio.exe` e selecione a placa de saída em **WASAPI Exclusive** → clique em **Aplicar**.
+   - *(Opcional)* Clique em **`⚙ Configurações`** no topo esquerdo para ajustar o **Tema** (*Seguir Sistema*, *Escuro* para palco noturno ou *Claro* para shows de dia/ambientes bem iluminados) e o **Idioma** (*Português-BR*, *English* ou *Español* — atualiza a interface e a prioridade de voz do anúncio no Click).
 2. Confirme no topo esquerdo: **`48000 Hz`** e **`XRUN: 0`**.
 3. Clique em **`TESTAR L (CLICK)`**:
    - Confirme que o tom de `1 kHz` toca **somente nos fones (IEM)** e **zero som no PA**.
@@ -55,7 +56,7 @@ Manual prático para preparar o notebook Windows, conferir o isolamento **L (Cli
 | **`Espaço`** | **PLAY / STOP** (com rampa suave *click-free* e proteção anti-duplo toque; durante intervalo dispara a próxima imediatamente) |
 | **`Esc`** ou **`F12`** | **PANIC STOP** (fade-out suave de emergência `350 ms` sem estalo no PA / cancela contagem de intervalo) |
 | **`H`** ou **`P`** | **ESPERAR / ▶ RETOMAR** (segura o disparo automático ao fim da música atual ou cancela o intervalo para o cantor falar; aperte de novo para retomar a fila) |
-| **`↑`** / **`↓`** | **Deslizar pela playlist** (move o cursor visual ciano e rola o setlist sem interromper a música atual) |
+| **`↑`** / **`↓`** | **Deslizar pela playlist** (move o cursor visual de destaque e rola o setlist sem interromper a música atual) |
 | **`PageUp`** / **`PageDown`** | **Deslizar rápido** pela playlist (5 músicas por vez) |
 | **`End`** | **Ir para a última música** da playlist (destaca e rola até o fim) |
 | **`Home`** | **Voltar para a música em execução** no topo da lista *(2º toque vai para a 1ª faixa)* |

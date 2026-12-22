@@ -13,8 +13,10 @@
 mod audio;
 mod config;
 mod decoder;
+mod i18n;
 mod ipc;
 mod setlist;
+mod theme;
 mod tts;
 mod ui_widgets;
 mod video;
@@ -29,8 +31,10 @@ use crate::audio::{
     WasapiMode,
 };
 use crate::config::AppConfig;
+use crate::i18n::{strings, AppLanguage};
 use crate::ipc::{InstanceRole, IpcEvent, SingleInstanceGuard};
 use crate::setlist::{EndBehavior, QueueAction, ShowQueue};
+use crate::theme::{AppTheme, StagePalette};
 use crate::tts::{clean_title_for_speech, spawn_tts_worker, TtsRequest, TtsResponse};
 use crate::ui_widgets::{
     draw_seek_scrubber, draw_vu_meter, generate_app_icon, paint_icon, vector_icon_button,
@@ -74,6 +78,7 @@ struct DecodeResponse {
 struct PendingTtsPlay {
     entry_id: u64,
     tts_key: String,
+    language: AppLanguage,
     track: Arc<DecodedTrack>,
     trim_r_linear: f32,
     requested_at: Instant,
@@ -104,6 +109,9 @@ struct LiveAudioApp {
     engine: Option<AudioEngine>,
     engine_status_msg: String,
     show_soundcheck_panel: bool,
+    show_settings_dialog: bool,
+    theme: AppTheme,
+    language: AppLanguage,
     stage_locked: bool,
     trim_trailing_silence: bool,
     tts_preroll_enabled: bool,
@@ -140,9 +148,9 @@ struct LiveAudioApp {
     pitch_rx: Receiver<PitchResponse>,
     tts_tx: Sender<TtsRequest>,
     tts_rx: Receiver<TtsResponse>,
-    tts_cache: HashMap<(String, u32), Arc<Vec<f32>>>,
-    tts_cache_order: VecDeque<(String, u32)>,
-    tts_in_flight: HashSet<(String, u32)>,
+    tts_cache: HashMap<(String, u32, AppLanguage), Arc<Vec<f32>>>,
+    tts_cache_order: VecDeque<(String, u32, AppLanguage)>,
+    tts_in_flight: HashSet<(String, u32, AppLanguage)>,
     pending_tts_play: Option<PendingTtsPlay>,
     pending_segue_gap: Option<PendingSegueGap>,
     last_error: Option<String>,
@@ -214,6 +222,9 @@ impl LiveAudioApp {
             engine: None,
             engine_status_msg: String::new(),
             show_soundcheck_panel: saved_cfg.show_soundcheck_panel,
+            show_settings_dialog: false,
+            theme: saved_cfg.theme,
+            language: saved_cfg.language,
             stage_locked: false,
             trim_trailing_silence: saved_cfg.trim_trailing_silence,
             tts_preroll_enabled: saved_cfg.tts_preroll_enabled,
@@ -270,6 +281,7 @@ impl LiveAudioApp {
                 cache_key: String::new(),
                 speech_text: String::new(),
                 target_sample_rate: app.current_sample_rate(),
+                language: app.language,
             });
         }
 
@@ -304,6 +316,8 @@ impl LiveAudioApp {
             video_window_pos: self.video_window_pos,
             video_window_size: self.video_window_size,
             video_window_fullscreen: self.video_window_fullscreen,
+            theme: self.theme,
+            language: self.language,
         }
         .save();
     }
@@ -368,7 +382,7 @@ impl LiveAudioApp {
                 }
             }
             Err(err) => {
-                self.engine_status_msg = "Engine de áudio inativa".to_string();
+                self.engine_status_msg = strings(self.language).engine_inactive.to_string();
                 self.last_error = Some(err);
             }
         }
@@ -404,7 +418,9 @@ impl LiveAudioApp {
                 }
             } else {
                 self.last_error = Some(
-                    "Pare a música atual antes de substituir o setlist completo.".to_string(),
+                    strings(self.language)
+                        .err_stop_before_replace_setlist
+                        .to_string(),
                 );
             }
         }
@@ -481,13 +497,15 @@ impl LiveAudioApp {
             return None;
         }
         let sr = self.current_sample_rate();
-        let key = (speech.clone(), sr);
+        let lang = self.language;
+        let key = (speech.clone(), sr, lang);
         if !self.tts_cache.contains_key(&key) && !self.tts_in_flight.contains(&key) {
             self.tts_in_flight.insert(key);
             let _ = self.tts_tx.send(TtsRequest {
                 cache_key: speech.clone(),
                 speech_text: speech.clone(),
                 target_sample_rate: sr,
+                language: lang,
             });
         }
         Some(speech)
@@ -502,11 +520,11 @@ impl LiveAudioApp {
             return None;
         }
         self.tts_cache
-            .get(&(speech, self.current_sample_rate()))
+            .get(&(speech, self.current_sample_rate(), self.language))
             .cloned()
     }
 
-    fn store_tts_in_cache(&mut self, key: (String, u32), buf: Arc<Vec<f32>>) {
+    fn store_tts_in_cache(&mut self, key: (String, u32, AppLanguage), buf: Arc<Vec<f32>>) {
         if !self.tts_cache.contains_key(&key) {
             self.tts_cache_order.push_back(key.clone());
         }
@@ -556,6 +574,7 @@ impl LiveAudioApp {
             self.pending_tts_play = Some(PendingTtsPlay {
                 entry_id,
                 tts_key,
+                language: self.language,
                 track,
                 trim_r_linear,
                 requested_at: Instant::now(),
@@ -584,7 +603,7 @@ impl LiveAudioApp {
     fn poll_tts(&mut self) {
         let cur_sr = self.current_sample_rate();
         while let Ok(resp) = self.tts_rx.try_recv() {
-            let key = (resp.cache_key.clone(), resp.target_sample_rate);
+            let key = (resp.cache_key.clone(), resp.target_sample_rate, resp.language);
             self.tts_in_flight.remove(&key);
 
             match resp.result {
@@ -592,7 +611,9 @@ impl LiveAudioApp {
                     self.store_tts_in_cache(key, Arc::clone(&buf));
 
                     let should_fire = self.pending_tts_play.as_ref().is_some_and(|p| {
-                        p.tts_key == resp.cache_key && resp.target_sample_rate == cur_sr
+                        p.tts_key == resp.cache_key
+                            && p.language == resp.language
+                            && resp.target_sample_rate == cur_sr
                     });
                     if should_fire {
                         if let Some(pending) = self.pending_tts_play.take() {
@@ -617,7 +638,7 @@ impl LiveAudioApp {
                     let should_fallback = self
                         .pending_tts_play
                         .as_ref()
-                        .is_some_and(|p| p.tts_key == resp.cache_key);
+                        .is_some_and(|p| p.tts_key == resp.cache_key && p.language == resp.language);
                     if should_fallback {
                         if let Some(pending) = self.pending_tts_play.take() {
                             let still_current = self
@@ -651,7 +672,10 @@ impl LiveAudioApp {
                     .current_entry()
                     .is_some_and(|e| e.id == pending.entry_id);
                 if still_current {
-                    let preroll_l = self.tts_cache.get(&(pending.tts_key, cur_sr)).cloned();
+                    let preroll_l = self
+                        .tts_cache
+                        .get(&(pending.tts_key, cur_sr, pending.language))
+                        .cloned();
                     if let Some(eng) = &mut self.engine {
                         eng.send(AudioCommand::LoadAndPlay {
                             track: pending.track,
@@ -1058,6 +1082,31 @@ impl LiveAudioApp {
         if ctx.wants_keyboard_input() {
             return;
         }
+        let is_playing = state != TransportState::Stopped;
+
+        // While the Settings dialog is open, only allow emergency Panic Stop (F12 always,
+        // Esc when playing) or closing the dialog with Esc when stopped.
+        if self.show_settings_dialog {
+            let (esc, f12) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Escape),
+                    i.key_pressed(egui::Key::F12),
+                )
+            });
+            if f12 || (esc && is_playing) {
+                self.video_segue_keep_alive_until = None;
+                self.pending_segue_gap = None;
+                self.pending_tts_play = None;
+                self.test_tone = TestToneChannel::Off;
+                if let Some(eng) = &mut self.engine {
+                    eng.send(AudioCommand::PanicStop);
+                }
+            } else if esc {
+                self.show_settings_dialog = false;
+            }
+            return;
+        }
+
         let mut play_stop = false;
         let mut panic = false;
         let mut toggle_hold = false;
@@ -1105,8 +1154,6 @@ impl LiveAudioApp {
                 }
             }
         });
-
-        let is_playing = state != TransportState::Stopped;
 
         if panic {
             self.video_segue_keep_alive_until = None;
@@ -1183,29 +1230,36 @@ impl LiveAudioApp {
     fn render_left_execution_column(
         &mut self,
         ui: &mut egui::Ui,
+        palette: &StagePalette,
         snap: Option<crate::audio::TelemetrySnapshot>,
         transport_state: TransportState,
         is_playing: bool,
     ) {
-        // 1. Header + Stage Lock + Telemetry
+        let t = strings(self.language);
+
+        // 1. Header + Stage Lock + Soundcheck + Settings + Telemetry
         ui.horizontal_wrapped(|ui| {
-            ui.heading(RichText::new("LIVEAUDIO").strong().color(Color32::WHITE));
+            ui.heading(RichText::new("LIVEAUDIO").strong().color(palette.text_primary));
 
             let lock_btn = vector_text_button(
                 ui,
+                palette,
                 if self.stage_locked {
                     IconKind::Lock
                 } else {
                     IconKind::Unlock
                 },
-                if self.stage_locked { "Palco Travado" } else { "Travar Palco" },
+                if self.stage_locked {
+                    t.stage_locked
+                } else {
+                    t.lock_stage
+                },
                 Vec2::new(118.0, 30.0),
                 if self.stage_locked {
-                    Color32::from_rgb(175, 115, 28)
+                    palette.btn_lock_active
                 } else {
-                    Color32::from_rgb(46, 50, 60)
+                    palette.btn_neutral
                 },
-                Color32::WHITE,
                 true,
             );
             if lock_btn.clicked() {
@@ -1214,11 +1268,15 @@ impl LiveAudioApp {
 
             if ui
                 .add(
-                    egui::Button::new(if self.show_soundcheck_panel {
-                        "Ocultar Saída"
-                    } else {
-                        "Saída / Soundcheck"
-                    })
+                    egui::Button::new(
+                        RichText::new(if self.show_soundcheck_panel {
+                            t.hide_output
+                        } else {
+                            t.output_soundcheck
+                        })
+                        .color(palette.btn_neutral.fg),
+                    )
+                    .fill(palette.btn_neutral.fill)
                     .min_size(Vec2::new(105.0, 30.0)),
                 )
                 .clicked()
@@ -1226,25 +1284,45 @@ impl LiveAudioApp {
                 self.show_soundcheck_panel = !self.show_soundcheck_panel;
                 self.persist_config();
             }
+
+            if vector_text_button(
+                ui,
+                palette,
+                IconKind::Settings,
+                t.settings_btn,
+                Vec2::new(112.0, 30.0),
+                palette.btn_neutral,
+                true,
+            )
+            .on_hover_text(t.settings_tooltip)
+            .clicked()
+            {
+                self.show_settings_dialog = true;
+            }
         });
 
         ui.horizontal_wrapped(|ui| {
+            let status_text = if self.engine.is_none() {
+                t.engine_inactive
+            } else {
+                &self.engine_status_msg
+            };
             ui.label(
-                RichText::new(&self.engine_status_msg)
+                RichText::new(status_text)
                     .size(11.5)
-                    .color(Color32::from_gray(170)),
+                    .color(palette.text_secondary),
             );
             if let Some(s) = snap {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Reset").clicked() {
+                    if ui.small_button(t.reset_btn).clicked() {
                         if let Some(eng) = &self.engine {
                             eng.reset_telemetry();
                         }
                     }
                     let xrun_color = if s.underrun_count == 0 {
-                        Color32::from_rgb(70, 210, 120)
+                        palette.status_playing
                     } else {
-                        Color32::from_rgb(245, 70, 70)
+                        palette.status_danger
                     };
                     ui.label(
                         RichText::new(format!("XRUN: {}", s.underrun_count))
@@ -1253,12 +1331,10 @@ impl LiveAudioApp {
                             .color(xrun_color),
                     );
                     ui.label(
-                        RichText::new(format!(
-                            "CPU: {:.1}% (pico {:.1}%)",
-                            s.callback_load_pct, s.max_callback_load_pct
-                        ))
-                        .monospace()
-                        .size(12.0),
+                        RichText::new(t.format_cpu(s.callback_load_pct, s.max_callback_load_pct))
+                            .monospace()
+                            .size(12.0)
+                            .color(palette.text_secondary),
                     );
                 });
             }
@@ -1266,15 +1342,12 @@ impl LiveAudioApp {
 
         if let Some(err) = &self.last_error {
             egui::Frame::NONE
-                .fill(Color32::from_rgb(90, 32, 32))
+                .fill(palette.error_bg)
+                .stroke(egui::Stroke::new(1.0_f32, palette.error_border))
                 .corner_radius(6.0)
                 .inner_margin(6.0)
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(err)
-                            .size(12.5)
-                            .color(Color32::from_rgb(255, 215, 215)),
-                    );
+                    ui.label(RichText::new(err).size(12.5).color(palette.error_fg));
                 });
         }
 
@@ -1287,7 +1360,7 @@ impl LiveAudioApp {
                         .iter()
                         .find(|d| Some(&d.id) == self.selected_device_id.as_ref())
                         .map(|d| d.name.clone())
-                        .unwrap_or_else(|| "Dispositivo Padrão".to_string());
+                        .unwrap_or_else(|| t.default_device.to_string());
 
                     ui.add_enabled_ui(!self.stage_locked, |ui| {
                         egui::ComboBox::from_id_salt("output_device_combo")
@@ -1296,7 +1369,7 @@ impl LiveAudioApp {
                             .show_ui(ui, |ui| {
                                 for dev in &self.devices {
                                     let label = if dev.is_default {
-                                        format!("{} (Padrão)", dev.name)
+                                        format!("{} {}", dev.name, t.default_suffix)
                                     } else {
                                         dev.name.clone()
                                     };
@@ -1320,7 +1393,7 @@ impl LiveAudioApp {
                         );
 
                         if ui
-                            .add(egui::Button::new("Aplicar").min_size(Vec2::new(68.0, 28.0)))
+                            .add(egui::Button::new(t.apply_btn).min_size(Vec2::new(68.0, 28.0)))
                             .clicked()
                         {
                             self.devices = list_output_devices().unwrap_or_default();
@@ -1337,20 +1410,18 @@ impl LiveAudioApp {
                     let r_active = self.test_tone == TestToneChannel::RightVs;
                     let half_w = ((ui.available_width() - 8.0) * 0.5).max(120.0);
 
+                    let l_colors = if l_active {
+                        palette.btn_test_l_active
+                    } else {
+                        palette.btn_neutral
+                    };
                     let btn_l = egui::Button::new(
-                        RichText::new(if l_active {
-                            "PARAR L (CLICK)"
-                        } else {
-                            "TESTAR L (CLICK)"
-                        })
-                        .strong(),
+                        RichText::new(if l_active { t.stop_test_l } else { t.test_l })
+                            .strong()
+                            .color(l_colors.fg),
                     )
                     .min_size(Vec2::new(half_w, 36.0))
-                    .fill(if l_active {
-                        Color32::from_rgb(35, 130, 210)
-                    } else {
-                        Color32::from_rgb(42, 48, 58)
-                    });
+                    .fill(l_colors.fill);
                     if ui.add_enabled(is_stopped, btn_l).clicked() {
                         self.test_tone = if l_active {
                             TestToneChannel::Off
@@ -1362,20 +1433,18 @@ impl LiveAudioApp {
                         }
                     }
 
+                    let r_colors = if r_active {
+                        palette.btn_test_r_active
+                    } else {
+                        palette.btn_neutral
+                    };
                     let btn_r = egui::Button::new(
-                        RichText::new(if r_active {
-                            "PARAR R (VS)"
-                        } else {
-                            "TESTAR R (VS)"
-                        })
-                        .strong(),
+                        RichText::new(if r_active { t.stop_test_r } else { t.test_r })
+                            .strong()
+                            .color(r_colors.fg),
                     )
                     .min_size(Vec2::new(half_w, 36.0))
-                    .fill(if r_active {
-                        Color32::from_rgb(40, 165, 95)
-                    } else {
-                        Color32::from_rgb(42, 48, 58)
-                    });
+                    .fill(r_colors.fill);
                     if ui.add_enabled(is_stopped, btn_r).clicked() {
                         self.test_tone = if r_active {
                             TestToneChannel::Off
@@ -1409,41 +1478,38 @@ impl LiveAudioApp {
                 .queue
                 .current_entry()
                 .map(|e| e.title.clone())
-                .unwrap_or_else(|| "Nenhuma música na lista".to_string());
+                .unwrap_or_else(|| t.no_song_in_list.to_string());
             let next_title = self
                 .queue
                 .next_entry()
                 .map(|e| e.title.clone())
-                .unwrap_or_else(|| "Fim do setlist".to_string());
+                .unwrap_or_else(|| t.end_of_setlist.to_string());
 
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let (badge_text, badge_color) = if self.queue.waiting_for_resume && !is_playing
                     {
-                        ("⏸ AGUARDANDO FALA".to_string(), Color32::from_rgb(245, 190, 55))
+                        (t.status_waiting_speech.to_string(), palette.status_hold)
                     } else if !is_playing {
                         if let Some(gap) = &self.pending_segue_gap {
                             let rem = gap
                                 .fire_at
                                 .saturating_duration_since(Instant::now())
                                 .as_secs_f32();
-                            (
-                                format!("⏳ PRÓXIMA EM {:.1}s", rem),
-                                Color32::from_rgb(100, 200, 255),
-                            )
+                            (t.format_next_in(rem), palette.status_info)
                         } else {
-                            ("■ PARADO".to_string(), Color32::from_gray(165))
+                            (t.status_stopped.to_string(), palette.status_stopped)
                         }
                     } else {
                         match transport_state {
                             TransportState::Playing => {
-                                ("▶ TOCANDO".to_string(), Color32::from_rgb(65, 220, 125))
+                                (t.status_playing.to_string(), palette.status_playing)
                             }
                             TransportState::FadingOut => {
-                                ("↘ FADE OUT".to_string(), Color32::from_rgb(245, 165, 50))
+                                (t.status_fade_out.to_string(), palette.status_warning)
                             }
                             TransportState::Stopped => {
-                                ("■ PARADO".to_string(), Color32::from_gray(165))
+                                (t.status_stopped.to_string(), palette.status_stopped)
                             }
                         }
                     };
@@ -1458,9 +1524,9 @@ impl LiveAudioApp {
                             && remaining <= 15.0
                             && transport_state == TransportState::Playing
                         {
-                            Color32::from_rgb(245, 185, 50)
+                            palette.status_warning
                         } else {
-                            Color32::WHITE
+                            palette.text_primary
                         };
                         ui.label(
                             RichText::new(format!("-{}", format_mm_ss(remaining)))
@@ -1473,7 +1539,7 @@ impl LiveAudioApp {
                             RichText::new(format!("{} /", format_mm_ss(elapsed)))
                                 .monospace()
                                 .size(16.0)
-                                .color(Color32::from_gray(180)),
+                                .color(palette.text_secondary),
                         );
                     });
                 });
@@ -1482,43 +1548,43 @@ impl LiveAudioApp {
                     RichText::new(&cur_title)
                         .strong()
                         .size(22.0)
-                        .color(Color32::WHITE),
+                        .color(palette.text_primary),
                 );
 
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new(format!("⏭ PRÓXIMA: {next_title}"))
+                        RichText::new(t.format_up_next(&next_title))
                             .strong()
                             .size(14.0)
-                            .color(Color32::from_rgb(120, 195, 255)),
+                            .color(palette.status_info),
                     );
                     if self.queue.hold_auto_advance {
                         let hold_txt = if self.queue.waiting_for_resume {
-                            "  [EM ESPERA — clique em RETOMAR ▶ para disparar]"
+                            t.hold_waiting_banner
                         } else {
-                            "  [ESPERA ARMADA — vai pausar ao fim desta faixa]"
+                            t.hold_armed_banner
                         };
                         ui.label(
                             RichText::new(hold_txt)
                                 .strong()
                                 .size(12.5)
-                                .color(Color32::from_rgb(250, 195, 65)),
+                                .color(palette.status_hold),
                         );
                     }
                     if !self.decoding_entry_ids.is_empty() {
                         ui.label(
-                            RichText::new("  ⏳ Decodificando...")
+                            RichText::new(t.decoding_status)
                                 .italics()
                                 .size(12.5)
-                                .color(Color32::from_rgb(245, 200, 90)),
+                                .color(palette.status_warning),
                         );
                     }
                     if !self.pitching_entry_ids.is_empty() {
                         ui.label(
-                            RichText::new("  ⏳ Ajustando tom (VS)...")
+                            RichText::new(t.pitching_status)
                                 .italics()
                                 .size(12.5)
-                                .color(Color32::from_rgb(110, 210, 255)),
+                                .color(palette.status_info),
                         );
                     }
                 });
@@ -1528,7 +1594,7 @@ impl LiveAudioApp {
                 // M3 #1: Clickable & draggable seek scrubber!
                 let can_seek = s.total_frames > 0;
                 if let Some(norm) =
-                    draw_seek_scrubber(ui, progress, can_seek, &mut self.scrub_preview)
+                    draw_seek_scrubber(ui, palette, progress, can_seek, &mut self.scrub_preview)
                 {
                     let target_frame = ((norm as f64) * (s.total_frames as f64)).round() as u64;
                     if let Some(eng) = &mut self.engine {
@@ -1545,8 +1611,14 @@ impl LiveAudioApp {
                     if cols[0]
                         .add_enabled(
                             can_prev,
-                            egui::Button::new(RichText::new("⏮ ANT").strong().size(15.0))
-                                .min_size(Vec2::new(w0, 52.0)),
+                            egui::Button::new(
+                                RichText::new(t.btn_prev)
+                                    .strong()
+                                    .size(15.0)
+                                    .color(palette.btn_neutral.fg),
+                            )
+                            .fill(palette.btn_neutral.fill)
+                            .min_size(Vec2::new(w0, 52.0)),
                         )
                         .clicked()
                         && self.debounce_ok()
@@ -1561,13 +1633,13 @@ impl LiveAudioApp {
                         .add_enabled(
                             can_play,
                             egui::Button::new(
-                                RichText::new("▶ PLAY")
+                                RichText::new(t.btn_play)
                                     .strong()
                                     .size(17.0)
-                                    .color(Color32::WHITE),
+                                    .color(palette.btn_play.fg),
                             )
                             .min_size(Vec2::new(w1, 52.0))
-                            .fill(Color32::from_rgb(32, 148, 78)),
+                            .fill(palette.btn_play.fill),
                         )
                         .clicked()
                     {
@@ -1578,9 +1650,14 @@ impl LiveAudioApp {
                     if cols[2]
                         .add_enabled(
                             is_playing || self.pending_segue_gap.is_some(),
-                            egui::Button::new(RichText::new("■ STOP").strong().size(17.0))
-                                .min_size(Vec2::new(w2, 52.0))
-                                .fill(Color32::from_rgb(70, 76, 90)),
+                            egui::Button::new(
+                                RichText::new(t.btn_stop)
+                                    .strong()
+                                    .size(17.0)
+                                    .color(palette.btn_stop.fg),
+                            )
+                            .min_size(Vec2::new(w2, 52.0))
+                            .fill(palette.btn_stop.fill),
                         )
                         .clicked()
                         && self.debounce_ok()
@@ -1598,8 +1675,14 @@ impl LiveAudioApp {
                     if cols[3]
                         .add_enabled(
                             can_next,
-                            egui::Button::new(RichText::new("⏭ PRÓX").strong().size(15.0))
-                                .min_size(Vec2::new(w3, 52.0)),
+                            egui::Button::new(
+                                RichText::new(t.btn_next)
+                                    .strong()
+                                    .size(15.0)
+                                    .color(palette.btn_neutral.fg),
+                            )
+                            .fill(palette.btn_neutral.fill)
+                            .min_size(Vec2::new(w3, 52.0)),
                         )
                         .clicked()
                         && self.debounce_ok()
@@ -1615,13 +1698,13 @@ impl LiveAudioApp {
                 ui.columns(2, |cols| {
                     let w0 = cols[0].available_width();
                     let panic_btn = egui::Button::new(
-                        RichText::new("⚠ PANIC STOP [Esc]")
+                        RichText::new(t.btn_panic_stop)
                             .strong()
                             .size(16.0)
-                            .color(Color32::WHITE),
+                            .color(palette.btn_panic.fg),
                     )
                     .min_size(Vec2::new(w0, 54.0))
-                    .fill(Color32::from_rgb(195, 35, 35));
+                    .fill(palette.btn_panic.fill);
                     if cols[0].add(panic_btn).clicked() {
                         self.video_segue_keep_alive_until = None;
                         self.pending_segue_gap = None;
@@ -1634,40 +1717,38 @@ impl LiveAudioApp {
 
                     // M3 #2: ESPERAR / ▶ RETOMAR (pauses auto-advance for singer talk, then resumes!)
                     let w1 = cols[1].available_width();
-                    let (hold_icon, hold_label, hold_fill) = if self.queue.waiting_for_resume
+                    let (hold_icon, hold_label, hold_colors) = if self.queue.waiting_for_resume
                         && !is_playing
                     {
                         (
                             IconKind::ResumePlay,
-                            "RETOMAR FILA [H]",
-                            Color32::from_rgb(35, 165, 90),
+                            t.btn_resume_queue,
+                            palette.btn_hold_resume,
                         )
                     } else if self.queue.hold_auto_advance {
                         (
                             IconKind::HoldPause,
-                            "ESPERANDO FIM [H]",
-                            Color32::from_rgb(205, 130, 22),
+                            t.btn_holding_end,
+                            palette.btn_hold_armed,
                         )
                     } else {
                         (
                             IconKind::HoldPause,
-                            "ESPERAR / ▶ [H]",
-                            Color32::from_rgb(56, 66, 84),
+                            t.btn_hold_idle,
+                            palette.btn_hold_idle,
                         )
                     };
 
                     if vector_text_button(
                         &mut cols[1],
+                        palette,
                         hold_icon,
                         hold_label,
                         Vec2::new(w1, 54.0),
-                        hold_fill,
-                        Color32::WHITE,
+                        hold_colors,
                         true,
                     )
-                    .on_hover_text(
-                        "Pausa o disparo automático ao fim da faixa atual (para o cantor falar). Clique novamente para retomar a sequência.",
-                    )
+                    .on_hover_text(t.hold_tooltip)
                     .clicked()
                         && self.debounce_ok()
                     {
@@ -1681,22 +1762,29 @@ impl LiveAudioApp {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 draw_vu_meter(
                     ui,
-                    "CANAL L — CLICK / GUIA (IEM)",
+                    palette,
+                    t.channel_l_label,
                     s.peak_l,
                     s.clip_l,
-                    Color32::from_rgb(55, 165, 245),
+                    palette.vu_bar_l,
                 );
                 ui.horizontal(|ui| {
+                    let mute_l_colors = if self.mute_l {
+                        palette.btn_mute_active
+                    } else {
+                        palette.btn_neutral
+                    };
                     let mute_btn = egui::Button::new(
-                        RichText::new(if self.mute_l { "MUTADO [M]" } else { "MUTE L [M]" })
-                            .strong(),
+                        RichText::new(if self.mute_l {
+                            t.muted_l_btn
+                        } else {
+                            t.mute_l_btn
+                        })
+                        .strong()
+                        .color(mute_l_colors.fg),
                     )
                     .min_size(Vec2::new(125.0, 40.0))
-                    .fill(if self.mute_l {
-                        Color32::from_rgb(200, 55, 55)
-                    } else {
-                        Color32::from_rgb(48, 54, 66)
-                    });
+                    .fill(mute_l_colors.fill);
                     if ui.add(mute_btn).clicked() {
                         self.mute_l = !self.mute_l;
                         if let Some(eng) = &mut self.engine {
@@ -1706,7 +1794,7 @@ impl LiveAudioApp {
                     let slider = ui.add(
                         egui::Slider::new(&mut self.gain_l_db, -36.0..=6.0)
                             .suffix(" dB")
-                            .text("Vol L"),
+                            .text(t.vol_l_label),
                     );
                     if slider.changed() {
                         if let Some(eng) = &mut self.engine {
@@ -1722,26 +1810,29 @@ impl LiveAudioApp {
 
                 draw_vu_meter(
                     ui,
-                    "CANAL R — VS MONO (PA / Limiter -1dB)",
+                    palette,
+                    t.channel_r_label,
                     s.peak_r,
                     s.clip_r,
-                    Color32::from_rgb(55, 200, 115),
+                    palette.vu_bar_r,
                 );
                 ui.horizontal(|ui| {
+                    let mute_r_colors = if self.mute_r {
+                        palette.btn_mute_active
+                    } else {
+                        palette.btn_neutral
+                    };
                     let mute_btn = egui::Button::new(
                         RichText::new(if self.mute_r {
-                            "MUTADO [Shift+M]"
+                            t.muted_r_btn
                         } else {
-                            "MUTE R [Shift+M]"
+                            t.mute_r_btn
                         })
-                        .strong(),
+                        .strong()
+                        .color(mute_r_colors.fg),
                     )
                     .min_size(Vec2::new(140.0, 40.0))
-                    .fill(if self.mute_r {
-                        Color32::from_rgb(200, 55, 55)
-                    } else {
-                        Color32::from_rgb(48, 54, 66)
-                    });
+                    .fill(mute_r_colors.fill);
                     if ui.add(mute_btn).clicked() {
                         self.mute_r = !self.mute_r;
                         if let Some(eng) = &mut self.engine {
@@ -1751,7 +1842,7 @@ impl LiveAudioApp {
                     let slider = ui.add(
                         egui::Slider::new(&mut self.gain_r_db, -36.0..=6.0)
                             .suffix(" dB")
-                            .text("Vol R"),
+                            .text(t.vol_r_label),
                     );
                     if slider.changed() {
                         if let Some(eng) = &mut self.engine {
@@ -1776,9 +1867,9 @@ impl LiveAudioApp {
 
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Tom VS (R):")
+                            RichText::new(t.pitch_vs_label)
                                 .size(12.5)
-                                .color(Color32::from_gray(190)),
+                                .color(palette.text_secondary),
                         );
                         ui.add_enabled_ui(can_edit_pitch, |ui| {
                             if ui
@@ -1787,7 +1878,7 @@ impl LiveAudioApp {
                                     egui::Button::new(RichText::new("-1").strong())
                                         .min_size(Vec2::new(36.0, 28.0)),
                                 )
-                                .on_hover_text("Descer 1 semitom no Canal R (antes de dar Play)")
+                                .on_hover_text(t.pitch_down_tooltip)
                                 .clicked()
                             {
                                 new_pitch = (cur_pitch - 1).clamp(MIN_PITCH_SEMITONES, MAX_PITCH_SEMITONES);
@@ -1799,9 +1890,9 @@ impl LiveAudioApp {
                                 format!("{cur_pitch} st")
                             };
                             let pitch_color = if cur_pitch == 0 {
-                                Color32::from_gray(195)
+                                palette.text_primary
                             } else {
-                                Color32::from_rgb(100, 210, 255)
+                                palette.status_info
                             };
                             ui.label(
                                 RichText::new(pitch_label)
@@ -1817,7 +1908,7 @@ impl LiveAudioApp {
                                     egui::Button::new(RichText::new("+1").strong())
                                         .min_size(Vec2::new(36.0, 28.0)),
                                 )
-                                .on_hover_text("Subir 1 semitom no Canal R (antes de dar Play)")
+                                .on_hover_text(t.pitch_up_tooltip)
                                 .clicked()
                             {
                                 new_pitch = (cur_pitch + 1).clamp(MIN_PITCH_SEMITONES, MAX_PITCH_SEMITONES);
@@ -1829,7 +1920,7 @@ impl LiveAudioApp {
                                         egui::Button::new("0 st")
                                             .min_size(Vec2::new(42.0, 28.0)),
                                     )
-                                    .on_hover_text("Voltar ao tom original (bypass 0% CPU)")
+                                    .on_hover_text(t.pitch_reset_tooltip)
                                     .clicked()
                             {
                                 new_pitch = 0;
@@ -1838,9 +1929,9 @@ impl LiveAudioApp {
 
                         if is_playing {
                             ui.label(
-                                RichText::new("(pare para alterar)")
+                                RichText::new(t.pitch_stop_to_edit)
                                     .size(11.0)
-                                    .color(Color32::from_gray(135)),
+                                    .color(palette.text_muted),
                             );
                         }
                     });
@@ -1857,7 +1948,14 @@ impl LiveAudioApp {
     }
 
     /// Right Half (50%): Execution List / Setlist Panel with crisp vector icons (M3 #4).
-    fn render_right_setlist_column(&mut self, ui: &mut egui::Ui, is_playing: bool) {
+    fn render_right_setlist_column(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &StagePalette,
+        is_playing: bool,
+    ) {
+        let t = strings(self.language);
+
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_min_height(ui.available_height());
 
@@ -1873,22 +1971,13 @@ impl LiveAudioApp {
             };
 
             ui.horizontal(|ui| {
-                let heading_text = if is_filtered {
-                    format!(
-                        "Lista de Execução ({matching_count} de {} música(s))",
-                        self.queue.entries.len()
-                    )
-                } else {
-                    format!(
-                        "Lista de Execução ({} música(s))",
-                        self.queue.entries.len()
-                    )
-                };
+                let heading_text =
+                    t.format_setlist_heading(self.queue.entries.len(), matching_count, is_filtered);
                 ui.heading(
                     RichText::new(heading_text)
                         .strong()
                         .size(18.0)
-                        .color(Color32::WHITE),
+                        .color(palette.text_primary),
                 );
             });
 
@@ -1896,18 +1985,18 @@ impl LiveAudioApp {
             ui.horizontal_wrapped(|ui| {
                 if vector_text_button(
                     ui,
+                    palette,
                     IconKind::Plus,
-                    "Adicionar",
+                    t.add_btn,
                     Vec2::new(112.0, 38.0),
-                    Color32::from_rgb(38, 108, 180),
-                    Color32::WHITE,
+                    palette.btn_primary,
                     true,
                 )
                 .clicked()
                 {
                     if let Some(files) = rfd::FileDialog::new()
                         .add_filter(
-                            "Áudio / Vídeo VS",
+                            t.dialog_audio_video_filter,
                             &["wav", "flac", "mp3", "wma", "m4a", "ogg", "mp4", "m4v"],
                         )
                         .pick_files()
@@ -1918,17 +2007,17 @@ impl LiveAudioApp {
 
                 if vector_text_button(
                     ui,
+                    palette,
                     IconKind::FolderOpen,
-                    "Abrir Setlist",
+                    t.open_setlist_btn,
                     Vec2::new(124.0, 38.0),
-                    Color32::from_rgb(52, 58, 70),
-                    Color32::WHITE,
+                    palette.btn_neutral,
                     !self.stage_locked && !is_playing,
                 )
                 .clicked()
                 {
                     if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Setlist LiveAudio", &["json"])
+                        .add_filter(t.dialog_setlist_filter, &["json"])
                         .pick_file()
                     {
                         match self.queue.load_from_file(&path) {
@@ -1945,18 +2034,18 @@ impl LiveAudioApp {
 
                 if vector_text_button(
                     ui,
+                    palette,
                     IconKind::Save,
-                    "Salvar",
+                    t.save_btn,
                     Vec2::new(94.0, 38.0),
-                    Color32::from_rgb(52, 58, 70),
-                    Color32::WHITE,
+                    palette.btn_neutral,
                     !self.queue.entries.is_empty(),
                 )
                 .clicked()
                 {
                     if let Some(path) = rfd::FileDialog::new()
                         .set_file_name("setlist_show.json")
-                        .add_filter("Setlist LiveAudio", &["json"])
+                        .add_filter(t.dialog_setlist_filter, &["json"])
                         .save_file()
                     {
                         if let Err(e) = self.queue.save_to_file(&path) {
@@ -1972,17 +2061,21 @@ impl LiveAudioApp {
 
             // Global End-Behavior Toggle + Inter-Song Gap (Segue)
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Padrão ao fim:").size(12.5).color(Color32::from_gray(180)));
+                ui.label(
+                    RichText::new(t.default_end_label)
+                        .size(12.5)
+                        .color(palette.text_secondary),
+                );
                 let prev_behavior = self.queue.default_end_behavior;
                 ui.selectable_value(
                     &mut self.queue.default_end_behavior,
                     EndBehavior::StopAtEnd,
-                    "Pausar (Stop at End)",
+                    t.end_behavior_stop,
                 );
                 ui.selectable_value(
                     &mut self.queue.default_end_behavior,
                     EndBehavior::Segue,
-                    "Auto-Próxima (Segue)",
+                    t.end_behavior_segue,
                 );
                 if self.queue.default_end_behavior != prev_behavior {
                     self.persist_config();
@@ -1996,12 +2089,10 @@ impl LiveAudioApp {
                                 .range(0.0..=30.0)
                                 .speed(0.1)
                                 .fixed_decimals(1)
-                                .prefix("Intervalo: ")
+                                .prefix(t.interval_prefix)
                                 .suffix(" s"),
                         )
-                        .on_hover_text(
-                            "Tempo de pausa (em segundos) entre o fim de uma música e o início automático da próxima no modo Segue.",
-                        );
+                        .on_hover_text(t.interval_tooltip);
                     if gap_resp.drag_stopped() || (gap_resp.changed() && !gap_resp.dragged()) {
                         self.inter_song_gap_sec = self.inter_song_gap_sec.clamp(0.0, 30.0);
                         self.persist_config();
@@ -2013,10 +2104,8 @@ impl LiveAudioApp {
             ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(!self.stage_locked, |ui| {
                     let prev_trim = self.trim_trailing_silence;
-                    ui.checkbox(&mut self.trim_trailing_silence, "Pular silêncio final (VS)")
-                        .on_hover_text(
-                            "Analisa o canal R (VS) do fim para o começo (-45 dBFS + margem de 400 ms) para pular longos silêncios ou clicks finais.",
-                        );
+                    ui.checkbox(&mut self.trim_trailing_silence, t.trim_silence_checkbox)
+                        .on_hover_text(t.trim_silence_tooltip);
                     if self.trim_trailing_silence != prev_trim {
                         if let Some(eng) = &mut self.engine {
                             eng.send(AudioCommand::SetTrimTrailingSilence(
@@ -2027,10 +2116,8 @@ impl LiveAudioApp {
                     }
 
                     let prev_tts = self.tts_preroll_enabled;
-                    ui.checkbox(&mut self.tts_preroll_enabled, "Anunciar nome no Click (1,5x)")
-                        .on_hover_text(
-                            "Pré-roll com voz sintetizada em memória e enviada exclusivamente ao canal L (Click). Zero vazamento no P.A.",
-                        );
+                    ui.checkbox(&mut self.tts_preroll_enabled, t.tts_preroll_checkbox)
+                        .on_hover_text(t.tts_preroll_tooltip);
                     if self.tts_preroll_enabled != prev_tts {
                         if !self.tts_preroll_enabled {
                             self.pending_tts_play = None;
@@ -2041,10 +2128,8 @@ impl LiveAudioApp {
                     }
 
                     let prev_vid = self.show_video_window;
-                    ui.checkbox(&mut self.show_video_window, "Exibir vídeo (MP4)")
-                        .on_hover_text(
-                            "Abre janela separada sobreposta com o vídeo (máx. 720p) sincronizado ao áudio quando uma faixa .mp4 inicia e fecha automaticamente ao terminar.",
-                        );
+                    ui.checkbox(&mut self.show_video_window, t.show_video_checkbox)
+                        .on_hover_text(t.show_video_tooltip);
                     if self.show_video_window != prev_vid {
                         self.persist_config();
                     }
@@ -2052,11 +2137,9 @@ impl LiveAudioApp {
             });
 
             ui.label(
-                RichText::new(
-                    "Cima/Baixo deslizar • End fim • Home atual • Enter tocar/fila • Esq/Dir ant/próx",
-                )
-                .size(11.5)
-                .color(Color32::from_gray(145)),
+                RichText::new(t.keyboard_hints)
+                    .size(11.5)
+                    .color(palette.text_muted),
             );
 
             // Textual search bar (accent-insensitive, case-insensitive, multi-token, Ctrl+F)
@@ -2069,9 +2152,9 @@ impl LiveAudioApp {
                     icon_rect.shrink(3.0),
                     IconKind::Search,
                     if is_filtered {
-                        Color32::from_rgb(75, 190, 255)
+                        palette.search_icon_active
                     } else {
-                        Color32::from_gray(160)
+                        palette.search_icon_idle
                     },
                 );
 
@@ -2080,7 +2163,7 @@ impl LiveAudioApp {
                 let search_resp = ui.add_sized(
                     Vec2::new(input_w, 32.0),
                     egui::TextEdit::singleline(&mut self.setlist_search)
-                        .hint_text("Buscar música no setlist... [Ctrl+F]"),
+                        .hint_text(t.search_placeholder),
                 );
 
                 if self.focus_search_requested {
@@ -2105,22 +2188,22 @@ impl LiveAudioApp {
                         }
                         search_resp.surrender_focus();
                     } else if down {
-                        if let Some(t) = self.queue.step_visible(
+                        if let Some(t_idx) = self.queue.step_visible(
                             self.selected_list_index,
                             &self.setlist_search,
                             1,
                         ) {
-                            self.selected_list_index = Some(t);
-                            self.scroll_request = Some(SetlistScrollRequest::Reveal(t));
+                            self.selected_list_index = Some(t_idx);
+                            self.scroll_request = Some(SetlistScrollRequest::Reveal(t_idx));
                         }
                     } else if up {
-                        if let Some(t) = self.queue.step_visible(
+                        if let Some(t_idx) = self.queue.step_visible(
                             self.selected_list_index,
                             &self.setlist_search,
                             -1,
                         ) {
-                            self.selected_list_index = Some(t);
-                            self.scroll_request = Some(SetlistScrollRequest::Reveal(t));
+                            self.selected_list_index = Some(t_idx);
+                            self.scroll_request = Some(SetlistScrollRequest::Reveal(t_idx));
                         }
                     } else if end_key {
                         if let Some(last_idx) = self.queue.last_visible_index(&self.setlist_search)
@@ -2146,12 +2229,12 @@ impl LiveAudioApp {
                 if !self.setlist_search.is_empty()
                     && vector_icon_button(
                         ui,
+                        palette,
                         IconKind::TrashX,
                         Vec2::new(32.0, 32.0),
-                        Color32::from_rgb(70, 56, 62),
-                        Color32::WHITE,
+                        palette.btn_search_clear,
                         true,
-                        "Limpar busca [Esc]",
+                        t.clear_search_tooltip,
                     )
                     .clicked()
                 {
@@ -2196,18 +2279,16 @@ impl LiveAudioApp {
                         ui.add_space(40.0);
                         ui.vertical_centered(|ui| {
                             ui.label(
-                                RichText::new("Lista vazia")
+                                RichText::new(t.empty_list_title)
                                     .strong()
                                     .size(18.0)
-                                    .color(Color32::from_gray(160)),
+                                    .color(palette.text_secondary),
                             );
                             ui.add_space(6.0);
                             ui.label(
-                                RichText::new(
-                                    "Clique em '+ Adicionar', arraste arquivos WAV/FLAC/MP3/WMA aqui\nou dê duplo clique em um arquivo no Explorer.",
-                                )
-                                .size(13.5)
-                                .color(Color32::from_gray(135)),
+                                RichText::new(t.empty_list_subtitle)
+                                    .size(13.5)
+                                    .color(palette.text_muted),
                             );
                         });
                         return;
@@ -2217,18 +2298,15 @@ impl LiveAudioApp {
                         ui.add_space(32.0);
                         ui.vertical_centered(|ui| {
                             ui.label(
-                                RichText::new(format!(
-                                    "Nenhuma música encontrada para \"{}\"",
-                                    self.setlist_search.trim()
-                                ))
-                                .strong()
-                                .size(15.5)
-                                .color(Color32::from_gray(175)),
+                                RichText::new(t.format_no_match(self.setlist_search.trim()))
+                                    .strong()
+                                    .size(15.5)
+                                    .color(palette.text_secondary),
                             );
                             ui.add_space(8.0);
                             if ui
                                 .add(
-                                    egui::Button::new("Limpar busca")
+                                    egui::Button::new(t.clear_search_btn)
                                         .min_size(Vec2::new(130.0, 36.0)),
                                 )
                                 .clicked()
@@ -2250,19 +2328,19 @@ impl LiveAudioApp {
                         let is_loading = self.decoding_entry_ids.contains(&entry.id);
                         let is_cached = self.decoded_cache.contains_key(&entry.path);
 
-                        let row_fill = if is_cur && is_playing {
-                            Color32::from_rgb(24, 72, 44)
+                        let (row_fill, row_border) = if is_cur && is_playing {
+                            (palette.row_playing_bg, palette.row_playing_border)
                         } else if is_cur {
-                            Color32::from_rgb(38, 54, 76)
+                            (palette.row_armed_bg, palette.row_armed_border)
                         } else if is_next {
-                            Color32::from_rgb(34, 44, 60)
+                            (palette.row_next_bg, palette.row_next_border)
                         } else {
-                            Color32::from_rgb(28, 30, 36)
+                            (palette.row_default_bg, palette.row_default_border)
                         };
                         let row_stroke = if is_selected {
-                            egui::Stroke::new(2.0_f32, Color32::from_rgb(80, 200, 255))
+                            egui::Stroke::new(2.0_f32, palette.row_selected_stroke)
                         } else {
-                            egui::Stroke::NONE
+                            egui::Stroke::new(1.0_f32, row_border)
                         };
 
                         let card_resp = egui::Frame::NONE
@@ -2274,24 +2352,24 @@ impl LiveAudioApp {
                                 // Top line of song card: Play/Select title button + vector action buttons
                                 ui.horizontal(|ui| {
                                     let badge = if entry.missing_on_disk {
-                                        ("AUSENTE", Color32::from_rgb(245, 85, 85))
+                                        (t.badge_missing, palette.status_danger)
                                     } else if is_loading {
-                                        ("LENDO...", Color32::from_rgb(245, 200, 80))
+                                        (t.badge_loading, palette.status_warning)
                                     } else if is_cur && is_playing {
-                                        ("TOCANDO", Color32::from_rgb(75, 230, 135))
+                                        (t.badge_playing, palette.status_playing)
                                     } else if is_cur {
-                                        ("ARMADA", Color32::from_rgb(130, 200, 255))
+                                        (t.badge_armed, palette.status_armed)
                                     } else if is_next {
-                                        ("PRÓXIMA", Color32::from_rgb(245, 195, 70))
+                                        (t.badge_next, palette.status_next)
                                     } else {
-                                        ("FILA", Color32::from_gray(140))
+                                        (t.badge_queue, palette.status_stopped)
                                     };
 
                                     let title_btn = egui::Button::new(
                                         RichText::new(format!("{:02}. {}", idx + 1, entry.title))
                                             .strong()
                                             .size(15.5)
-                                            .color(Color32::WHITE),
+                                            .color(palette.text_primary),
                                     )
                                     .frame(false)
                                     .min_size(Vec2::new(140.0, 34.0));
@@ -2299,9 +2377,9 @@ impl LiveAudioApp {
                                     if ui
                                         .add(title_btn)
                                         .on_hover_text(if is_playing {
-                                            "Clique para colocar como PRÓXIMA na fila (sem interromper)"
+                                            t.row_click_playing_tooltip
                                         } else {
-                                            "Clique para tocar imediatamente"
+                                            t.row_click_stopped_tooltip
                                         })
                                         .clicked()
                                     {
@@ -2324,12 +2402,12 @@ impl LiveAudioApp {
 
                                             if vector_icon_button(
                                                 ui,
+                                                palette,
                                                 IconKind::TrashX,
                                                 Vec2::new(32.0, 32.0),
-                                                Color32::from_rgb(115, 42, 42),
-                                                Color32::WHITE,
+                                                palette.btn_trash,
                                                 can_remove,
-                                                "Remover da lista",
+                                                t.remove_from_list_tooltip,
                                             )
                                             .clicked()
                                             {
@@ -2338,15 +2416,15 @@ impl LiveAudioApp {
 
                                             if vector_icon_button(
                                                 ui,
+                                                palette,
                                                 IconKind::ArrowDown,
                                                 Vec2::new(32.0, 32.0),
-                                                Color32::from_rgb(50, 56, 68),
-                                                Color32::WHITE,
+                                                palette.btn_neutral,
                                                 can_edit && !is_filtered && idx + 1 < total_rows,
                                                 if is_filtered {
-                                                    "Limpe a busca para reordenar"
+                                                    t.clear_search_to_reorder_tooltip
                                                 } else {
-                                                    "Descer na lista"
+                                                    t.move_down_tooltip
                                                 },
                                             )
                                             .clicked()
@@ -2356,15 +2434,15 @@ impl LiveAudioApp {
 
                                             if vector_icon_button(
                                                 ui,
+                                                palette,
                                                 IconKind::ArrowUp,
                                                 Vec2::new(32.0, 32.0),
-                                                Color32::from_rgb(50, 56, 68),
-                                                Color32::WHITE,
+                                                palette.btn_neutral,
                                                 can_edit && !is_filtered && idx > 0,
                                                 if is_filtered {
-                                                    "Limpe a busca para reordenar"
+                                                    t.clear_search_to_reorder_tooltip
                                                 } else {
-                                                    "Subir na lista"
+                                                    t.move_up_tooltip
                                                 },
                                             )
                                             .clicked()
@@ -2375,32 +2453,32 @@ impl LiveAudioApp {
                                             // Per-song Stop vs Segue vector icon toggle!
                                             let eff = entry.end_behavior.unwrap_or(default_end);
                                             let is_override = entry.end_behavior.is_some();
-                                            let (beh_icon, beh_fill, beh_tip) = match eff {
+                                            let (beh_icon, beh_colors, beh_tip) = match eff {
                                                 EndBehavior::Segue => (
                                                     IconKind::SegueLoop,
                                                     if is_override {
-                                                        Color32::from_rgb(35, 130, 88)
+                                                        palette.btn_segue_override
                                                     } else {
-                                                        Color32::from_rgb(42, 74, 62)
+                                                        palette.btn_segue_default
                                                     },
-                                                    "Fim da faixa: Auto-Próxima (clique para alternar)",
+                                                    t.row_end_segue_tooltip,
                                                 ),
                                                 EndBehavior::StopAtEnd => (
                                                     IconKind::StopEnd,
                                                     if is_override {
-                                                        Color32::from_rgb(135, 92, 34)
+                                                        palette.btn_stop_end_override
                                                     } else {
-                                                        Color32::from_rgb(50, 56, 68)
+                                                        palette.btn_neutral
                                                     },
-                                                    "Fim da faixa: Pausar ao Fim (clique para alternar)",
+                                                    t.row_end_stop_tooltip,
                                                 ),
                                             };
                                             if vector_icon_button(
                                                 ui,
+                                                palette,
                                                 beh_icon,
                                                 Vec2::new(32.0, 32.0),
-                                                beh_fill,
-                                                Color32::WHITE,
+                                                beh_colors,
                                                 can_edit,
                                                 beh_tip,
                                             )
@@ -2414,32 +2492,32 @@ impl LiveAudioApp {
                                                 let eff_vid = entry
                                                     .effective_video_window(self.show_video_window);
                                                 let vid_override = entry.video_window.is_some();
-                                                let (vid_lbl, vid_fill, vid_tip) = if eff_vid {
+                                                let (vid_lbl, vid_colors, vid_tip) = if eff_vid {
                                                     (
-                                                        "VID",
+                                                        t.vid_on_label,
                                                         if vid_override {
-                                                            Color32::from_rgb(30, 125, 175)
+                                                            palette.btn_video_override_on
                                                         } else {
-                                                            Color32::from_rgb(38, 72, 96)
+                                                            palette.btn_video_default_on
                                                         },
                                                         if vid_override {
-                                                            "Janela de vídeo: FORÇAR LIGADA nesta música (clique para alternar)"
+                                                            t.vid_force_on_tooltip
                                                         } else {
-                                                            "Janela de vídeo: LIGADA (padrão global — clique para alternar)"
+                                                            t.vid_default_on_tooltip
                                                         },
                                                     )
                                                 } else {
                                                     (
-                                                        "SEM VID",
+                                                        t.vid_off_label,
                                                         if vid_override {
-                                                            Color32::from_rgb(130, 72, 42)
+                                                            palette.btn_video_override_off
                                                         } else {
-                                                            Color32::from_rgb(52, 54, 62)
+                                                            palette.btn_neutral
                                                         },
                                                         if vid_override {
-                                                            "Janela de vídeo: FORÇAR DESLIGADA nesta música (clique para alternar)"
+                                                            t.vid_force_off_tooltip
                                                         } else {
-                                                            "Janela de vídeo: DESLIGADA (padrão global — clique para alternar)"
+                                                            t.vid_default_off_tooltip
                                                         },
                                                     )
                                                 };
@@ -2447,9 +2525,9 @@ impl LiveAudioApp {
                                                     RichText::new(vid_lbl)
                                                         .strong()
                                                         .size(10.5)
-                                                        .color(Color32::WHITE),
+                                                        .color(vid_colors.fg),
                                                 )
-                                                .fill(vid_fill)
+                                                .fill(vid_colors.fill)
                                                 .min_size(Vec2::new(48.0, 32.0));
                                                 if ui
                                                     .add_enabled(can_edit, vid_btn)
@@ -2481,7 +2559,7 @@ impl LiveAudioApp {
                                             format_mm_ss(meta.duration_sec)
                                         };
                                         let tag = if meta.is_mono_warning {
-                                            format!("{dur} | MONO (só R)")
+                                            format!("{dur} | {}", t.mono_only_r_tag)
                                         } else if meta.is_lossy {
                                             format!("{dur} | {} (Lossy)", meta.codec)
                                         } else {
@@ -2492,18 +2570,18 @@ impl LiveAudioApp {
                                             )
                                         };
                                         let tag_color = if meta.is_mono_warning {
-                                            Color32::from_rgb(245, 100, 90)
+                                            palette.meta_mono
                                         } else if meta.is_lossy {
-                                            Color32::from_rgb(235, 195, 85)
+                                            palette.meta_lossy
                                         } else {
-                                            Color32::from_rgb(130, 215, 155)
+                                            palette.meta_ok
                                         };
                                         ui.label(RichText::new(tag).size(11.5).color(tag_color));
                                     } else if is_cached {
                                         ui.label(
                                             RichText::new("RAM OK")
                                                 .size(11.0)
-                                                .color(Color32::from_rgb(120, 210, 140)),
+                                                .color(palette.meta_ok),
                                         );
                                     }
 
@@ -2536,12 +2614,10 @@ impl LiveAudioApp {
                                                                 ..=MAX_PITCH_SEMITONES,
                                                         )
                                                         .speed(0.15)
-                                                        .prefix("Tom ")
+                                                        .prefix(t.pitch_drag_prefix)
                                                         .suffix(" st"),
                                                 )
-                                                .on_hover_text(
-                                                    "Ajuste de tom por música (-6 a +6 semitons no Canal R, salvo no setlist .json)",
-                                                )
+                                                .on_hover_text(t.pitch_drag_tooltip)
                                                 .changed()
                                             {
                                                 updated_pitch_idx = Some(idx);
@@ -2552,13 +2628,13 @@ impl LiveAudioApp {
                             });
 
                         match active_scroll_req {
-                            Some(SetlistScrollRequest::PinTop(t)) if t == idx => {
+                            Some(SetlistScrollRequest::PinTop(t_idx)) if t_idx == idx => {
                                 card_resp.response.scroll_to_me(Some(egui::Align::TOP));
                             }
-                            Some(SetlistScrollRequest::Reveal(t)) if t == idx => {
+                            Some(SetlistScrollRequest::Reveal(t_idx)) if t_idx == idx => {
                                 card_resp.response.scroll_to_me(None);
                             }
-                            Some(SetlistScrollRequest::PinBottom(t)) if t == idx => {
+                            Some(SetlistScrollRequest::PinBottom(t_idx)) if t_idx == idx => {
                                 card_resp.response.scroll_to_me(Some(egui::Align::BOTTOM));
                             }
                             _ => {}
@@ -2618,6 +2694,178 @@ impl LiveAudioApp {
                 }
             }
         });
+    }
+
+    /// Modal Settings dialog for Theme (System / Dark / Light) and Language (PT-BR / EN / ES).
+    fn render_settings_dialog(&mut self, ctx: &egui::Context, palette: &StagePalette) {
+        if !self.show_settings_dialog {
+            return;
+        }
+        let t = strings(self.language);
+
+        // Backdrop scrim to visually focus the modal and allow click-outside dismissal.
+        let screen_rect = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("settings_modal_scrim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen_rect.min)
+            .show(ctx, |ui| {
+                let resp = ui.allocate_response(screen_rect.size(), egui::Sense::click());
+                ui.painter().rect_filled(screen_rect, 0.0, palette.modal_scrim);
+                if resp.clicked() {
+                    self.show_settings_dialog = false;
+                }
+            });
+
+        let mut open = self.show_settings_dialog;
+        let mut theme_changed = false;
+        let mut language_changed = false;
+
+        egui::Window::new(t.settings_dialog_title)
+            .id(egui::Id::new("liveaudio_settings_window"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size(Vec2::new(460.0, 0.0))
+            .open(&mut open)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(palette.panel_bg)
+                    .stroke(egui::Stroke::new(1.2_f32, palette.border_strong))
+                    .inner_margin(egui::Margin::same(16))
+                    .corner_radius(10.0),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
+
+                // Theme Section
+                ui.label(
+                    RichText::new(t.settings_theme_section)
+                        .strong()
+                        .size(15.5)
+                        .color(palette.text_primary),
+                );
+                ui.label(
+                    RichText::new(t.settings_theme_desc)
+                        .size(12.5)
+                        .color(palette.text_secondary),
+                );
+
+                ui.columns(3, |cols| {
+                    let theme_options = [
+                        (AppTheme::System, t.theme_system_label),
+                        (AppTheme::Dark, t.theme_dark_label),
+                        (AppTheme::Light, t.theme_light_label),
+                    ];
+                    for (idx, (mode, label)) in theme_options.into_iter().enumerate() {
+                        let selected = self.theme == mode;
+                        let colors = if selected {
+                            palette.btn_primary
+                        } else {
+                            palette.btn_neutral
+                        };
+                        let w = cols[idx].available_width();
+                        let btn = egui::Button::new(
+                            RichText::new(label).strong().size(13.5).color(colors.fg),
+                        )
+                        .fill(colors.fill)
+                        .min_size(Vec2::new(w, 38.0));
+                        if cols[idx].add(btn).clicked() && !selected {
+                            self.theme = mode;
+                            theme_changed = true;
+                        }
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(2.0);
+
+                // Language Section
+                ui.label(
+                    RichText::new(t.settings_language_section)
+                        .strong()
+                        .size(15.5)
+                        .color(palette.text_primary),
+                );
+                ui.label(
+                    RichText::new(t.settings_language_desc)
+                        .size(12.5)
+                        .color(palette.text_secondary),
+                );
+
+                ui.columns(3, |cols| {
+                    for (idx, lang) in AppLanguage::ALL.into_iter().enumerate() {
+                        let selected = self.language == lang;
+                        let colors = if selected {
+                            palette.btn_primary
+                        } else {
+                            palette.btn_neutral
+                        };
+                        let w = cols[idx].available_width();
+                        let btn = egui::Button::new(
+                            RichText::new(lang.native_name())
+                                .strong()
+                                .size(13.0)
+                                .color(colors.fg),
+                        )
+                        .fill(colors.fill)
+                        .min_size(Vec2::new(w, 38.0));
+                        if cols[idx].add(btn).clicked() && !selected {
+                            self.language = lang;
+                            language_changed = true;
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(t.settings_saved_note)
+                            .size(11.5)
+                            .color(palette.text_muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let close_btn = egui::Button::new(
+                            RichText::new(t.close_btn)
+                                .strong()
+                                .size(13.5)
+                                .color(palette.btn_primary.fg),
+                        )
+                        .fill(palette.btn_primary.fill)
+                        .min_size(Vec2::new(92.0, 34.0));
+                        if ui.add(close_btn).clicked() {
+                            self.show_settings_dialog = false;
+                        }
+                    });
+                });
+            });
+
+        if !open {
+            self.show_settings_dialog = false;
+        }
+        if theme_changed {
+            theme::apply_theme(ctx, self.theme);
+            self.persist_config();
+        }
+        if language_changed {
+            let new_t = strings(self.language);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+                new_t.app_window_title.to_string(),
+            ));
+            if self.tts_preroll_enabled {
+                let _ = self.tts_tx.send(TtsRequest {
+                    cache_key: String::new(),
+                    speech_text: String::new(),
+                    target_sample_rate: self.current_sample_rate(),
+                    language: self.language,
+                });
+                self.preload_tts_for_active_and_next();
+            }
+            self.persist_config();
+        }
     }
     /// Manage the secondary overlay video window (`eframe` Multi-Viewport) synchronized
     /// to the WASAPI audio master clock:
@@ -2719,8 +2967,9 @@ impl LiveAudioApp {
             }
         }
 
+        let t = strings(self.language);
         let mut builder = egui::ViewportBuilder::default()
-            .with_title(format!("LiveAudio Vídeo — {video_title}"))
+            .with_title(format!("{} {video_title}", t.video_window_title_prefix))
             .with_always_on_top()
             .with_inner_size(self.video_window_size.unwrap_or([960.0, 540.0]))
             .with_min_inner_size([480.0, 270.0])
@@ -2803,7 +3052,8 @@ impl LiveAudioApp {
                         ui.centered_and_justified(|ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "Vídeo indisponível (áudio segue normal):\n{err}"
+                                    "{}\n{err}",
+                                    t.video_unavailable_prefix
                                 ))
                                 .size(15.0)
                                 .color(Color32::from_rgb(245, 190, 90)),
@@ -2835,7 +3085,7 @@ impl LiveAudioApp {
                         ui.painter().text(
                             bar_rect.center(),
                             egui::Align2::CENTER_CENTER,
-                            "F11: Tela cheia • Espaço: Stop • Esc/F12: Panic Stop • H: Esperar • X: Ocultar só o vídeo",
+                            t.video_hover_hint,
                             egui::FontId::proportional(12.0),
                             Color32::from_gray(215),
                         );
@@ -2963,14 +3213,32 @@ impl eframe::App for LiveAudioApp {
             }
         }
 
+        // Resolve active theme palette (automatically reacts to Windows Light/Dark changes in System mode).
+        let palette = StagePalette::for_theme(ctx.theme());
+
         // M3 #3 & #4: Clean 50/50 2-column stage grid (Left = Execution, Right = Setlist)!
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-            ui.columns(2, |cols| {
-                self.render_left_execution_column(&mut cols[0], snap, transport_state, is_playing);
-                self.render_right_setlist_column(&mut cols[1], is_playing);
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::central_panel(&ctx.style())
+                    .fill(palette.window_bg)
+                    .inner_margin(egui::Margin::same(10)),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                ui.columns(2, |cols| {
+                    self.render_left_execution_column(
+                        &mut cols[0],
+                        &palette,
+                        snap,
+                        transport_state,
+                        is_playing,
+                    );
+                    self.render_right_setlist_column(&mut cols[1], &palette, is_playing);
+                });
             });
-        });
+
+        // Settings modal dialog (Theme & Language).
+        self.render_settings_dialog(ctx, &palette);
 
         // Secondary overlay video window for .mp4 lyric playback (synced to WASAPI master clock).
         self.update_and_render_video_window(ctx, snap, transport_state, is_playing);
@@ -2990,9 +3258,12 @@ fn main() -> eframe::Result<()> {
         } => (guard, rx, wakeup_tx),
     };
 
+    let initial_cfg = AppConfig::load();
+    let initial_title = strings(initial_cfg.language).app_window_title;
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("LiveAudio — Player de VS (L = Click | R = VS)")
+            .with_title(initial_title)
             .with_inner_size([1240.0, 680.0])
             .with_min_inner_size([980.0, 560.0])
             .with_icon(Arc::new(generate_app_icon())),
@@ -3003,12 +3274,14 @@ fn main() -> eframe::Result<()> {
         "LiveAudio",
         options,
         Box::new(move |cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            theme::install_visuals(&cc.egui_ctx);
+            let app = LiveAudioApp::new(guard, ipc_rx, cli_files);
+            theme::apply_theme(&cc.egui_ctx, app.theme);
             let ctx_for_ipc = cc.egui_ctx.clone();
             let _ = wakeup_tx.send(Box::new(move || {
                 ctx_for_ipc.request_repaint();
             }));
-            Ok(Box::new(LiveAudioApp::new(guard, ipc_rx, cli_files)))
+            Ok(Box::new(app))
         }),
     )
 }

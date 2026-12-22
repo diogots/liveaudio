@@ -5,7 +5,9 @@
 //! - Programmatic RGBA window/taskbar icon
 
 use crate::audio::linear_to_dbfs;
+use crate::theme::{ButtonColors, StagePalette};
 use eframe::egui::{self, Color32, Pos2, Rect, Response, RichText, Sense, Stroke, Vec2};
+use std::f32::consts::TAU;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconKind {
@@ -22,6 +24,7 @@ pub enum IconKind {
     SegueLoop,
     StopEnd,
     Search,
+    Settings,
 }
 
 /// Draw a crisp geometric vector icon inside `rect`.
@@ -173,16 +176,32 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, kind: IconKind, color: Co
             let handle_end = Pos2::new(c.x + r * 0.88, c.y + r * 0.88);
             painter.line_segment([handle_start, handle_end], stroke);
         }
+        IconKind::Settings => {
+            // Crisp 8-tooth vector gear icon
+            let outer_r = r * 0.62;
+            let inner_r = r * 0.26;
+            let tooth_start = r * 0.62;
+            let tooth_end = r * 0.94;
+            painter.circle_stroke(c, outer_r, thin);
+            painter.circle_stroke(c, inner_r, thin);
+            for i in 0..8 {
+                let angle = (i as f32) * (TAU / 8.0);
+                let (sin_a, cos_a) = angle.sin_cos();
+                let p0 = Pos2::new(c.x + cos_a * tooth_start, c.y + sin_a * tooth_start);
+                let p1 = Pos2::new(c.x + cos_a * tooth_end, c.y + sin_a * tooth_end);
+                painter.line_segment([p0, p1], stroke);
+            }
+        }
     }
 }
 
 /// Square icon-only button with crisp vector glyph (great for Setlist row actions).
 pub fn vector_icon_button(
     ui: &mut egui::Ui,
+    palette: &StagePalette,
     icon: IconKind,
     size: Vec2,
-    fill: Color32,
-    icon_color: Color32,
+    colors: ButtonColors,
     enabled: bool,
     tooltip: &str,
 ) -> Response {
@@ -190,22 +209,23 @@ pub fn vector_icon_button(
     let (rect, resp) = ui.allocate_exact_size(size, sense);
 
     let bg = if !enabled {
-        Color32::from_rgb(36, 38, 44)
+        palette.btn_disabled.fill
     } else if resp.is_pointer_button_down_on() {
-        fill.gamma_multiply(0.8)
+        palette.pressed_fill(colors.fill)
     } else if resp.hovered() {
-        Color32::from_rgb(
-            fill.r().saturating_add(22),
-            fill.g().saturating_add(22),
-            fill.b().saturating_add(22),
-        )
+        palette.hover_fill(colors.fill)
     } else {
-        fill
+        colors.fill
     };
     let fg = if enabled {
-        icon_color
+        colors.fg
     } else {
-        Color32::from_gray(90)
+        palette.btn_disabled.fg
+    };
+    let border_col = if enabled && resp.hovered() {
+        palette.status_info
+    } else {
+        palette.border_strong
     };
 
     let painter = ui.painter();
@@ -213,7 +233,7 @@ pub fn vector_icon_button(
     painter.rect_stroke(
         rect,
         5.0,
-        Stroke::new(1.0_f32, Color32::from_gray(68)),
+        Stroke::new(1.0_f32, border_col),
         egui::StrokeKind::Inside,
     );
     let icon_rect = rect.shrink(6.0);
@@ -225,15 +245,20 @@ pub fn vector_icon_button(
 /// Button with a vector icon on the left + bold text label on the right.
 pub fn vector_text_button(
     ui: &mut egui::Ui,
+    palette: &StagePalette,
     icon: IconKind,
     label: &str,
     min_size: Vec2,
-    fill: Color32,
-    text_color: Color32,
+    colors: ButtonColors,
     enabled: bool,
 ) -> Response {
+    let fg = if enabled {
+        colors.fg
+    } else {
+        palette.btn_disabled.fg
+    };
     let font_id = egui::FontId::proportional(14.5);
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font_id, text_color);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font_id, fg);
     let desired_w = (galley.size().x + 42.0).max(min_size.x);
     let desired_size = Vec2::new(desired_w, min_size.y);
 
@@ -241,22 +266,18 @@ pub fn vector_text_button(
     let (rect, resp) = ui.allocate_exact_size(desired_size, sense);
 
     let bg = if !enabled {
-        Color32::from_rgb(38, 40, 46)
+        palette.btn_disabled.fill
     } else if resp.is_pointer_button_down_on() {
-        fill.gamma_multiply(0.82)
+        palette.pressed_fill(colors.fill)
     } else if resp.hovered() {
-        Color32::from_rgb(
-            fill.r().saturating_add(20),
-            fill.g().saturating_add(20),
-            fill.b().saturating_add(20),
-        )
+        palette.hover_fill(colors.fill)
     } else {
-        fill
+        colors.fill
     };
-    let fg = if enabled {
-        text_color
+    let border_col = if enabled && resp.hovered() {
+        palette.status_info
     } else {
-        Color32::from_gray(110)
+        palette.border_strong
     };
 
     let painter = ui.painter();
@@ -264,7 +285,7 @@ pub fn vector_text_button(
     painter.rect_stroke(
         rect,
         6.0,
-        Stroke::new(1.0_f32, Color32::from_gray(75)),
+        Stroke::new(1.0_f32, border_col),
         egui::StrokeKind::Inside,
     );
 
@@ -284,6 +305,7 @@ pub fn vector_text_button(
 /// Returns `Some(normalized_0_to_1)` whenever the user clicks or drags to seek.
 pub fn draw_seek_scrubber(
     ui: &mut egui::Ui,
+    palette: &StagePalette,
     progress: f32,
     enabled: bool,
     scrub_preview: &mut Option<f32>,
@@ -337,18 +359,18 @@ pub fn draw_seek_scrubber(
     );
 
     let painter = ui.painter();
-    painter.rect_filled(track_rect, 5.0, Color32::from_rgb(20, 22, 28));
+    painter.rect_filled(track_rect, 5.0, palette.scrubber_track_bg);
     painter.rect_stroke(
         track_rect,
         5.0,
-        Stroke::new(1.0_f32, Color32::from_gray(60)),
+        Stroke::new(1.0_f32, palette.scrubber_track_border),
         egui::StrokeKind::Inside,
     );
 
     let fill_color = if enabled {
-        Color32::from_rgb(45, 160, 235)
+        palette.scrubber_fill_enabled
     } else {
-        Color32::from_gray(70)
+        palette.scrubber_fill_disabled
     };
     if fill_rect.width() > 1.0 {
         painter.rect_filled(fill_rect, 5.0, fill_color);
@@ -360,49 +382,65 @@ pub fn draw_seek_scrubber(
         8.5
     };
     let thumb_color = if enabled {
-        Color32::from_rgb(65, 190, 255)
+        palette.scrubber_thumb_enabled
     } else {
-        Color32::from_gray(95)
+        palette.scrubber_thumb_disabled
     };
     painter.circle_filled(Pos2::new(thumb_x, cy), thumb_radius, thumb_color);
     painter.circle_stroke(
         Pos2::new(thumb_x, cy),
         thumb_radius,
-        Stroke::new(1.5_f32, Color32::WHITE),
+        Stroke::new(1.5_f32, palette.scrubber_thumb_stroke),
     );
 
     committed_seek
 }
 
 /// Draw an independent channel VU meter with dBFS readout and sticky CLIP LED.
-pub fn draw_vu_meter(ui: &mut egui::Ui, label: &str, peak: f32, clipped: bool, accent: Color32) {
+pub fn draw_vu_meter(
+    ui: &mut egui::Ui,
+    palette: &StagePalette,
+    label: &str,
+    peak: f32,
+    clipped: bool,
+    accent: Color32,
+) {
     let db = linear_to_dbfs(peak);
     let norm = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
 
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).strong().size(13.5));
+        ui.label(
+            RichText::new(label)
+                .strong()
+                .size(13.5)
+                .color(palette.text_primary),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let clip_color = if clipped {
-                Color32::from_rgb(235, 55, 55)
+                palette.vu_clip_active
             } else {
-                Color32::from_gray(75)
+                palette.vu_clip_inactive
             };
             ui.label(RichText::new("CLIP").strong().color(clip_color));
-            ui.label(RichText::new(format!("{db:5.1} dB")).monospace());
+            ui.label(
+                RichText::new(format!("{db:5.1} dB"))
+                    .monospace()
+                    .color(palette.text_secondary),
+            );
         });
     });
 
     let (rect, _) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), egui::Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, 4.0, Color32::from_rgb(24, 26, 32));
+    painter.rect_filled(rect, 4.0, palette.vu_track_bg);
 
     let fill_w = rect.width() * norm;
     let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
     let bar_color = if db >= -1.0 {
-        Color32::from_rgb(235, 64, 52)
+        palette.vu_bar_clip
     } else if db >= -6.0 {
-        Color32::from_rgb(240, 185, 45)
+        palette.vu_bar_warn
     } else {
         accent
     };
@@ -410,7 +448,7 @@ pub fn draw_vu_meter(ui: &mut egui::Ui, label: &str, peak: f32, clipped: bool, a
     painter.rect_stroke(
         rect,
         4.0,
-        Stroke::new(1.0_f32, Color32::from_gray(65)),
+        Stroke::new(1.0_f32, palette.vu_track_border),
         egui::StrokeKind::Inside,
     );
 }
@@ -457,7 +495,7 @@ fn sample_app_icon(u: f32, v: f32) -> [f32; 4] {
         col = [
             lerp_f32(72.0 / 255.0, 42.0 / 255.0, t),
             lerp_f32(195.0 / 255.0, 158.0 / 255.0, t),
-            lerp_f32(255.0 / 255.0, 242.0 / 255.0, t),
+            lerp_f32(1.0, 242.0 / 255.0, t),
             1.0,
         ];
     }

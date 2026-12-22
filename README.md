@@ -6,7 +6,7 @@
 
 ### Player Desktop Nativo em Rust para Disparo de VS em Show (`L = Click/Guia` | `R = VS Mono`)
 
-**Zero travamentos • Zero estalos • Zero vazamento de Click no PA • Executável único de 8,6 MB**
+**Zero travamentos • Zero estalos • Zero vazamento de Click no PA • Executável único de 8,7 MB**
 
 [![Release](https://img.shields.io/github/v/release/diogots/liveaudio?style=for-the-badge&color=22c55e&label=Download)](https://github.com/diogots/liveaudio/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows_10%2F11-x64_Standalone-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/diogots/liveaudio/releases/latest)
@@ -16,7 +16,7 @@
 
 <br/>
 
-[**⬇️ Baixar `liveaudio.exe` (v1.3.0 — 100% Portátil)**](https://github.com/diogots/liveaudio/releases/latest) • [**📖 Guia Rápido de Palco**](./docs/GUIA_DE_PALCO.md) • [**📋 Requisitos & Regras**](./docs/REQUISITOS.md) • [**💼 Licença Comercial**](./COMMERCIAL_LICENSE.md)
+[**⬇️ Baixar `liveaudio.exe` (v1.4.0 — 100% Portátil)**](https://github.com/diogots/liveaudio/releases/latest) • [**📖 Guia Rápido de Palco**](./docs/GUIA_DE_PALCO.md) • [**📋 Requisitos & Regras**](./docs/REQUISITOS.md) • [**💼 Licença Comercial**](./COMMERCIAL_LICENSE.md)
 
 </div>
 
@@ -96,25 +96,33 @@ Cada funcionalidade do **LiveAudio** nasceu diretamente de um problema chato que
 - **Como o LiveAudio resolve → Anti-Suspensão + Trava de Palco + `.exe` 100% Portátil**:
   - Bloqueia automaticamente suspensão e desligamento de tela enquanto aberto (`SetThreadExecutionState`).
   - **Travar Palco (*Stage Lock*)** bloqueia alterações de dispositivo, reordenação e configurações contra toques acidentais.
-  - Compilado com **`+crt-static`** em **1 único `liveaudio.exe` de `8,6 MB`**: jogue num pendrive e rode em qualquer Windows 10/11 (64-bit) sem instalador, sem DLLs extras e sem internet.
+  - Compilado com **`+crt-static`** em **1 único `liveaudio.exe` de `8,7 MB`**: jogue num pendrive e rode em qualquer Windows 10/11 (64-bit) sem instalador, sem DLLs extras e sem internet.
+
+### 13. 🌗 *"Show de dia / notebook em tema claro (ou equipe em inglês/espanhol) — e a tela fica ilegível!"*
+- **O perrengue**: Instalar um player pensado apenas para tema escuro em um Windows configurado no tema claro (ou tocar em palco aberto sob luz solar) costuma deixar textos invisíveis ou com contraste péssimo. Além disso, bandas e técnicos fora do Brasil precisam operar na própria língua.
+- **Como o LiveAudio resolve → Diálogo `⚙ Configurações` (Temas Claro / Escuro / Sistema + PT-BR / EN / ES)**:
+  - **Alto contraste garantido (WCAG 2.1 AA)** nos modos **Seguir Sistema**, **Escuro** (palco noturno) e **Claro** (dia / ambientes iluminados), com validação automatizada em testes unitários para todos os textos, badges, cards da fila, botões, *hover*, scrubber e VU meters (mantendo a janela de vídeo MP4 sempre em preto para projeção).
+  - **Internacionalização instantânea**: alterne entre **Português (Brasil)**, **English** e **Español** em tempo real — atualizando toda a interface, títulos das janelas e até a prioridade de voz do pré-roll falado no Click (TTS).
+  - Acessível pelo botão **Configurações** no cabeçalho (inclusive sob *Travar Palco*, sem nunca bloquear `Panic Stop`), com salvamento automático em `config.json`.
 
 ---
 
 ## ⚡ Comparativo Rápido
 
-| Critério de Palco | Players Comuns | DAWs Completas | **🎚️ LiveAudio v1.3** |
+| Critério de Palco | Players Comuns | DAWs Completas | **🎚️ LiveAudio v1.4** |
 | :--- | :---: | :---: | :---: |
 | **Isolamento L/R via WASAPI Exclusive** | ❌ Mixer Windows | ⚠️ Config complexa | ✅ **Nativo + Botões Testar L / R** |
 | **Vídeo `.mp4` com letra (janela automática)** | ⚠️ Perde isolamento/fila | ❌ Pesado / complexo | ✅ **Sobreposta (720p) sincronizada ao WASAPI (`0%` RT)** |
 | **Ajuste de tom (`-6..+6 st`) só no VS (R)** | ❌ Muda BPM / distorce Click | ⚠️ Complexo / pesado | ✅ **Phase Vocoder Off-RT (`0%` CPU RT, `0` drift)** |
+| **Temas Claro / Escuro (WCAG AA) + Idiomas** | ⚠️ Contraste inconsistente | ⚠️ Complexo | ✅ **Claro / Escuro / Sistema + PT-BR / EN / ES** |
 | **Pular silêncio / click sobrando no fim (VS)** | ❌ | ⚠️ Edição manual | ✅ **Detecção automática no R (`-45 dBFS` + `400 ms`)** |
-| **Anunciar nome da música no Click (1,5x)** | ❌ | ⚠️ Gravar áudio à mão | ✅ **Pré-roll offline em memória (só no L)** |
+| **Anunciar nome da música no Click (1,5x)** | ❌ | ⚠️ Gravar áudio à mão | ✅ **Pré-roll offline em memória (só no L, multi-idioma)** |
 | **Intervalo em segundos entre músicas (Segue)** | ❌ | ⚠️ Manual na timeline | ✅ **Configurável (`0.0–30.0 s`) com contagem** |
 | **Navegação 100% sem mouse + auto-scroll** | ❌ | ❌ | ✅ **`↑`/`↓`/`End`/`Home`/`Enter` + ativa no topo** |
 | **Clicar em outra música durante o show** | ❌ Corta a música atual! | ⚠️ Complexo | ✅ **Enfileira como PRÓXIMA sem corte** |
 | **Segurar fila pro cantor falar** | ❌ | ❌ Manual | ✅ **Botão `ESPERAR / ▶ RETOMAR` (1 toque)** |
 | **Formatos `WMA`, `MP3`, `WAV`, `FLAC`, `M4A`, `MP4`** | ✅ | ⚠️ Sem WMA/MP4 leve | ✅ **Todos nativos (Symphonia + Media Foundation)** |
-| **Peso / Instalação no PC de palco** | Instalador + DLLs | Gigabytes + Licença | ✅ **1 único `.exe` portátil de 8,6 MB** |
+| **Peso / Instalação no PC de palco** | Instalador + DLLs | Gigabytes + Licença | ✅ **1 único `.exe` portátil de 8,7 MB** |
 | **Uso de CPU Real-Time (48 kHz / 256 frames)** | Instável | Alto | ✅ **`< 1%` RT CPU • `0 XRUNs`** |
 
 ---
@@ -142,9 +150,10 @@ flowchart LR
 
 ## ⬇️ Download e Uso Rápido
 
-1. Baixe **`liveaudio.exe`** na página de [**Releases (v1.3.0)**](https://github.com/diogots/liveaudio/releases/latest).
+1. Baixe **`liveaudio.exe`** na página de [**Releases (v1.4.0)**](https://github.com/diogots/liveaudio/releases/latest).
 2. Execute o `liveaudio.exe` *(na 1ª vez em outro PC, se o Windows SmartScreen aparecer, clique em **Mais informações → Executar assim mesmo**)*.
-3. Selecione sua placa em **WASAPI Exclusive**, confira o cabeamento com **`TESTAR L (CLICK)`** e **`TESTAR R (VS)`**, escolha suas opções de automação (*Pular silêncio final*, *Anunciar nome no Click*, *Intervalo*) e adicione suas músicas.
+3. Se quiser ajustar o **Tema** (*Seguir Sistema*, *Escuro* ou *Claro*) ou o **Idioma** (*Português-BR*, *English* ou *Español*), clique em **`⚙ Configurações`** no topo esquerdo.
+4. Selecione sua placa em **WASAPI Exclusive**, confira o cabeamento com **`TESTAR L (CLICK)`** e **`TESTAR R (VS)`**, escolha suas opções de automação (*Pular silêncio final*, *Anunciar nome no Click*, *Intervalo*) e adicione suas músicas.
 
 👉 Veja o passo a passo completo de cabeamento, Direct Box e configuração do Windows em [**docs/GUIA_DE_PALCO.md**](./docs/GUIA_DE_PALCO.md).
 
@@ -179,14 +188,14 @@ Pré-requisitos no Windows: **Rust (`rustup`)** + **Visual Studio 2022 C++ Build
 git clone https://github.com/diogots/liveaudio.git
 cd liveaudio
 
-# Rodar todos os 25 testes (inclui soak test 30 min @ 48 kHz, WAV/MP3/WMA/MP4, silêncio R, TTS WinRT, Pitch e Vídeo 720p)
+# Rodar todos os 31 testes (inclui soak test 30 min @ 48 kHz, WAV/MP3/WMA/MP4, silêncio R, TTS WinRT, Pitch, Vídeo 720p, contraste WCAG Claro/Escuro e i18n)
 cargo test --release
 
 # Gerar o executável único 100% standalone (target\release\liveaudio.exe)
 cargo build --release
 ```
 
-> **Benchmarks automatizados (`cargo test --release`)**: **25/25 testes aprovados** sem warnings — varredura de 10 s de silêncio final em **`~1,4 ms`**, síntese TTS pt-BR em memória em **`~13–50 ms`** (`~180 KB`/faixa), decodificação de vídeo H.264 1080p→720p em streaming (`3,5 MB`/frame, `0%` CPU RT), transposição de 4 min @ 48 kHz mono em background (`0%` CPU RT, `0-sample drift`), e *soak test* de **30 minutos contínuos de DSP a 48 kHz** abaixo de **`< 0,3%` de carga RT**.
+> **Benchmarks automatizados (`cargo test --release`)**: **31/31 testes aprovados** sem warnings — validação matemática WCAG 2.1 AA de todos os pares de cor nos temas Claro e Escuro, integridade das traduções PT-BR/EN/ES, retrocompatibilidade de `config.json`, varredura de 10 s de silêncio final em **`~1,4 ms`**, síntese TTS em memória em **`~13–50 ms`** (`~180 KB`/faixa), decodificação de vídeo H.264 1080p→720p em streaming (`3,5 MB`/frame, `0%` CPU RT), transposição de 4 min @ 48 kHz mono em background (`0%` CPU RT, `0-sample drift`), e *soak test* de **30 minutos contínuos de DSP a 48 kHz** abaixo de **`< 0,3%` de carga RT**.
 
 ---
 

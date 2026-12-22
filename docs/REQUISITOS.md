@@ -1,16 +1,16 @@
-# Especificação de Requisitos de Software (ERS) — LiveAudio v1.3.0
+# Especificação de Requisitos de Software (ERS) — LiveAudio v1.4.0
 
 | Campo | Descrição |
 | :--- | :--- |
 | **Projeto** | **LiveAudio** — Player Desktop de VS em L/R para Show |
-| **Versão** | `1.3.0` |
-| **Data** | `20/12/2026` |
+| **Versão** | `1.4.0` |
+| **Data** | `22/12/2026` |
 | **Referência** | [Termo de Abertura do Projeto](./TERMO_DE_ABERTURA.md) |
 
 **Convenção de Prioridades (MoSCoW):**
 - **Must**: Obrigatório para estabilidade e operação segura em show.
 - **Should**: Muito desejável para agilidade e ergonomia de palco.
-- **Could**: Planejado para evoluções futuras (`v1.4` / `v2.0`).
+- **Could**: Planejado para evoluções futuras (`v1.5` / `v2.0`).
 
 ---
 
@@ -81,9 +81,11 @@ Estas regras têm prioridade máxima sobre qualquer conveniência de interface:
 | ID | Requisito | Prioridade | Critério de Aceite |
 | :--- | :--- | :---: | :--- |
 | **RF-15** | **Atalhos completos de teclado para operação sem mouse**: `Espaço` = Play/Stop, `Esc`/`F12` = Panic Stop, `H`/`P` = Esperar/Retomar, `←`/`→` = Transporte Anterior/Próxima, `↑`/`↓` = Deslizar playlist, `PageUp`/`PageDown` = Deslizar 5 faixas, `End` = Última música, `Home` = Voltar à ativa no topo (2º toque: 1ª faixa), `Enter` = Tocar/Enfileirar selecionada (RN-02), `M` / `Shift+M` = Mute L / R, `Ctrl+F` = Buscar, `F11` = Tela cheia da janela de vídeo. | **Must** | Todos os fluxos de palco operáveis 100% no teclado, inclusive com o foco na janela de vídeo sobreposta; atalhos globais não disparam durante digitação (exceto `↑`/`↓`/`End`/`Enter`/`Esc` integrados à caixa de busca). |
-| **RF-16** | **Interface 50/50 otimizada para Touchscreen e palco**: tema escuro de alto contraste, coluna esquerda (Execução/Soundcheck/Mixer) e direita (Lista de Execução), tipografia grande e botões com alvo mínimo `>= 52 px`. | **Must** | Todas as ações essenciais de show são operáveis confortavelmente em touchscreen ou teclado com leitura clara sob luz de palco. |
-| **RF-23** | **Trava de Palco (*Stage Lock*)**: alternador `Travar Palco` / `Palco Travado` na barra superior. | **Should** | Quando travado, bloqueia troca de dispositivo, abertura de setlist, reordenação/remoção, trim VS, tom e opções de automação (silêncio, TTS, intervalo e vídeo), evitando toques acidentais. |
-| **RF-27** | **Auto-scroll automático da setlist (faixa ativa no topo) e navegação visual por cursor**: rolagem acompanha automaticamente o avanço das músicas mantendo a faixa em execução no topo (sem excluir as anteriores), com borda ciano de destaque ao navegar via teclado. | **Must** | Ao avançar de música (inclusive nas últimas faixas da lista), a música ativa sobe automaticamente ao topo da área visível; músicas anteriores continuam acessíveis acima via `↑` ou rolagem; `End` leva ao fim sem espaço vazio desperdiçado. |
+| **RF-16** | **Interface 50/50 otimizada para Touchscreen e palco**: temas **Claro**, **Escuro** e **Seguir Sistema** com alto contraste (WCAG 2.1 AA), coluna esquerda (Execução/Soundcheck/Mixer) e direita (Lista de Execução), tipografia grande e botões com alvo mínimo `>= 52 px`. | **Must** | Todas as ações essenciais de show são operáveis confortavelmente em touchscreen ou teclado com leitura nítida tanto sob pouca luz de palco quanto em ambientes claros / Windows em tema claro. |
+| **RF-23** | **Trava de Palco (*Stage Lock*)**: alternador `Travar Palco` / `Palco Travado` na barra superior. | **Should** | Quando travado, bloqueia troca de dispositivo, abertura de setlist, reordenação/remoção, trim VS, tom e opções de automação (silêncio, TTS, intervalo e vídeo), evitando toques acidentais; o diálogo de **Configurações** (tema/idioma) permanece acessível por não afetar áudio nem fila. |
+| **RF-27** | **Auto-scroll automático da setlist (faixa ativa no topo) e navegação visual por cursor**: rolagem acompanha automaticamente o avanço das músicas mantendo a faixa em execução no topo (sem excluir as anteriores), com borda de destaque ao navegar via teclado. | **Must** | Ao avançar de música (inclusive nas últimas faixas da lista), a música ativa sobe automaticamente ao topo da área visível; músicas anteriores continuam acessíveis acima via `↑` ou rolagem; `End` leva ao fim sem espaço vazio desperdiçado. |
+| **RF-30** | **Diálogo de Configurações e Sistema de Temas (`Seguir Sistema` / `Escuro` / `Claro`)**: botão `⚙ Configurações` no cabeçalho abre modal centralizado para alternar o tema em tempo real com persistência em `config.json`. | **Must** | Alternar entre `Seguir Sistema`, `Escuro` e `Claro` atualiza instantaneamente superfícies, textos, badges, botões, cards da fila, scrubber e VU meters mantendo contraste WCAG 2.1 AA (e preservando a janela de vídeo MP4 com fundo preto); `F12` e `Esc` (durante reprodução) continuam disparando `Panic Stop` com o modal aberto. |
+| **RF-31** | **Internacionalização da Interface e Prioridade de Voz TTS (`PT-BR` / `EN` / `ES`)**: seletor de idioma no diálogo de Configurações suportando **Português (Brasil)**, **English** e **Español**, persistido em `config.json`. | **Should** | Alternar o idioma atualiza imediatamente 100% dos textos da UI (títulos de janela, botões, badges, tooltips, filtros de arquivo e overlay de vídeo) e ajusta a prioridade de seleção de voz WinRT TTS (com cache segregado por idioma). |
 
 ### 2.5 Segurança, Telemetria e Resiliência
 
@@ -103,14 +105,14 @@ Estas regras têm prioridade máxima sobre qualquer conveniência de interface:
 | **RNF-03** | **Desempenho & Latência** | Resposta imediata de disparo e baixíssimo uso de CPU RT. | Tempo entre `PLAY` e áudio `< 15 ms` (faixa em cache); carga média de CPU do callback `< 30%` do período do buffer (soak `--release` medido `< 1%`). |
 | **RNF-04** | **Qualidade de Áudio e Decodificação** | Decodificação nativa multi-formato e pipeline interno `f32`. | Decodificar `WAV`/`FLAC`/`MP3`/`M4A`/`OGG` (`symphonia`) e **`WMA`** nativamente via **Windows Media Foundation** (`MFSourceReader`) em thread de background, reamostrando para a taxa nativa da saída (`rubato` FFT) sem travar a UI ou o áudio. |
 | **RNF-05** | **Isolamento L/R** | Separação absoluta entre canais de saída (música, soundcheck e pré-roll TTS). | Crosstalk digital de software rigorosamente `0.0` (`-∞ dBFS`) entre L e R, validado por testes automatizados. |
-| **RNF-06** | **Usabilidade em Palco** | Legibilidade, ergonomia Touchscreen e consistência de renderização. | Modo escuro de alto contraste (WCAG AA+), botões primários `>= 52 px`, atualização suave a `60 FPS` e zero caracteres Unicode sem glifo na fonte embutida do `egui`. |
+| **RNF-06** | **Usabilidade e Acessibilidade Visual (Claro & Escuro)** | Legibilidade em qualquer iluminação, ergonomia Touchscreen e consistência de renderização. | Temas **Claro** e **Escuro** (e detecção automática do SO) validados por testes unitários WCAG 2.1 (`>= 7,0:1` em títulos/cronômetro, `>= 4,5:1` em textos/badges/botões inclusive em *hover*, `>= 3,0:1` em controles gráficos), botões primários `>= 52 px`, atualização suave a `60 FPS` e zero glifos ausentes. |
 | **RNF-07** | **Prevenção de Interrupções do SO** | Impedir economia de energia durante o show. | Invocar `SetThreadExecutionState` (`ES_CONTINUOUS \| ES_SYSTEM_REQUIRED \| ES_DISPLAY_REQUIRED`) enquanto o app estiver aberto. |
-| **RNF-08** | **Persistência Segura e Retrocompatível** | Evitar corrupção de setlists e configurações ao salvar ou atualizar versão. | Escrita atômica (`.json.tmp` + rename) para setlists e `%LOCALAPPDATA%\LiveAudio\config.json`, com `#[serde(default)]` garantindo retrocompatibilidade total entre versões (`v1.0.x` → `v1.3.x`). |
-| **RNF-09** | **Portabilidade / Distribuição** | Instalação zero no PC de palco. | Executável único nativo Windows x64 (`liveaudio.exe`, `< 20 MB`, atual `~8,65 MB`), sem runtime Python/JVM/Node.js e sem necessidade de internet. |
-| **RNF-10** | **Manutenibilidade** | Arquitetura modular desacoplada. | Separação limpa entre `audio` (`dsp`, `engine`, `pitch`), `decoder` (`symphonia_dec`, `wma_mf`), `video`, `tts`, `setlist`, `ipc`, `config` e `ui_widgets`, com suíte automatizada (`25/25` testes sem warnings). |
+| **RNF-08** | **Persistência Segura e Retrocompatível** | Evitar corrupção de setlists e configurações ao salvar ou atualizar versão. | Escrita atômica (`.json.tmp` + rename) para setlists e `%LOCALAPPDATA%\LiveAudio\config.json`, com `#[serde(default)]` garantindo retrocompatibilidade total entre versões (`v1.0.x` → `v1.4.x`). |
+| **RNF-09** | **Portabilidade / Distribuição** | Instalação zero no PC de palco. | Executável único nativo Windows x64 (`liveaudio.exe`, `< 20 MB`, atual `~8,74 MB`), sem runtime Python/JVM/Node.js e sem necessidade de internet. |
+| **RNF-10** | **Manutenibilidade** | Arquitetura modular desacoplada. | Separação limpa entre `audio` (`dsp`, `engine`, `pitch`), `decoder` (`symphonia_dec`, `wma_mf`), `video`, `tts`, `setlist`, `ipc`, `config`, `theme`, `i18n` e `ui_widgets`, com suíte automatizada (`31/31` testes sem warnings) e catálogo i18n verificado em tempo de compilação (`&'static str`, zero alocação extra no loop de 60 FPS). |
 | **RNF-11** | **Isolamento e Baixo Custo de Workers (Silêncio & TTS)** | Execução de análises e síntese fora da thread RT e sem bloquear o decode. | Varredura de `10 s` de silêncio final no canal R em `< 5 ms` (medido `~1,2 ms` em `--release`); síntese TTS em thread dedicada (`liveaudio-tts-worker`) com *warm-up* assíncrono no startup (`~27–41 ms`/faixa após aquecido) e `0%` de carga extra no callback WASAPI. |
-| **RNF-12** | **Orçamento Controlado de Memória (RAM)** | Evitar crescimento ilimitado de memória em shows longos e custo zero quando recurso está desativado. | Cache LRU de áudio limitado (`MAX_DECODED_CACHE = 4`, preservando atual + próxima); cache TTS limitado (`MAX_TTS_CACHE = 64`, `~160–200 KB`/fala ≈ `~12 MB`); inicialização *lazy* do motor WinRT TTS (**0 MB** adicionais quando desligado). |
-| **RNF-13** | **Resiliência e Portabilidade Offline do TTS** | Garantir funcionamento em qualquer PC Windows 10/11 sem nunca travar o show. | Usa WinRT OneCore nativo do Windows (100% offline, `+< 0,5 MB` no binário), seleção automática `pt-BR` → `pt-*` → voz padrão do SO, e *timeout fail-safe* não bloqueante (`750 ms`) que dispara a música sem pré-roll caso o SO não possua vozes ou falhe. |
+| **RNF-12** | **Orçamento Controlado de Memória (RAM)** | Evitar crescimento ilimitado de memória em shows longos e custo zero quando recurso está desativado. | Cache LRU de áudio limitado (`MAX_DECODED_CACHE = 4`, preservando atual + próxima); cache TTS limitado (`MAX_TTS_CACHE = 64`, segregado por idioma, `~160–200 KB`/fala ≈ `~12 MB`); inicialização *lazy* do motor WinRT TTS (**0 MB** adicionais quando desligado). |
+| **RNF-13** | **Resiliência e Portabilidade Offline do TTS** | Garantir funcionamento em qualquer PC Windows 10/11 sem nunca travar o show. | Usa WinRT OneCore nativo do Windows (100% offline, `+< 0,5 MB` no binário), seleção automática conforme o idioma configurado (`pt-BR`/`pt-*`, `en-US`/`en-*` ou `es-ES`/`es-*` → voz padrão do SO), e *timeout fail-safe* não bloqueante (`750 ms`) que dispara a música sem pré-roll caso o SO não possua vozes ou falhe. |
 | **RNF-14** | **Empacotamento Standalone e Metadados Nativos** | Zero dependências externas de runtime e identidade visual no Windows. | Linkagem com CRT estático (`+crt-static`, dispensa `VCRUNTIME140.dll`), ícone de aplicativo e recurso `VERSIONINFO` embutidos automaticamente no `.exe` via `build.rs`. |
 | **RNF-15** | **Operabilidade 100% Sem Mouse** | Permitir execução completa de show apenas com teclado. | Todas as operações de repertório, busca, navegação até o fim da lista, enfileiramento, transporte, espera e mute acessíveis por atalhos diretos sem exigir ponteiro de mouse. |
 | **RNF-16** | **Instância Única (Singleton) e IPC Local** | Evitar múltiplos processos concorrentes pelo dispositivo WASAPI Exclusive na sessão Windows. | Aquisição de mutex nomeado de kernel (`Local\LiveAudio_SingleInstance_v1`) e servidor IPC TCP loopback (`127.0.0.1:0` com porta persistida em `%LOCALAPPDATA%\LiveAudio\ipc_port`), encaminhando argumentos CLI da instância secundária e encerrando-a de forma limpa. |
@@ -119,13 +121,13 @@ Estas regras têm prioridade máxima sobre qualquer conveniência de interface:
 
 ---
 
-## 4. Evoluções Futuras (Backlog — v1.4 / v2.0)
+## 4. Evoluções Futuras (Backlog — v1.5 / v2.0)
 
 | ID | Funcionalidade Futura | Versão Alvo |
 | :--- | :--- | :---: |
-| **FUT-01** | Mapeamento de pedal / controlador **MIDI USB** (`midir`) para Play, Stop, Próxima, Esperar e Panic | `v1.4` |
-| **FUT-02** | Suporte a **2 arquivos separados por música** (`click.wav` → L, `vs.wav` → R) | `v1.4` |
-| **FUT-03** | **Marcadores de seção, loop e jump ao vivo** quantizado por compasso | `v1.5` |
+| **FUT-01** | Mapeamento de pedal / controlador **MIDI USB** (`midir`) para Play, Stop, Próxima, Esperar e Panic | `v1.5` |
+| **FUT-02** | Suporte a **2 arquivos separados por música** (`click.wav` → L, `vs.wav` → R) | `v1.5` |
+| **FUT-03** | **Marcadores de seção, loop e jump ao vivo** quantizado por compasso | `v1.6` |
 | **FUT-04** | **Metrônomo interno por BPM** + suporte a **4+ canais via ASIO** (multitrack) | `v2.0` |
 | **FUT-05** | Controle remoto via tablet/celular na rede local (**OSC / HTTP local**) | `v2.0` |
 
@@ -142,4 +144,5 @@ Antes de levar uma nova release para um show real, todos os testes abaixo devem 
 5. **Teste de Panic Stop e Seek (RN-03 / RF-09 / RF-21)**: Acionar `Panic Stop` (`Esc`/`F12`) e arrastar o cursor de *Seek* durante pico musical, confirmando transições suaves sem estalo no PA.
 6. **Teste de Ajuste de Tom em Semitons (RN-11 / RF-28 / RNF-17)**: Transpor uma música real em `-2 st` e `+2 st` (parado) e confirmar que apenas o Canal R (VS) muda de tom preservando o BPM, o Canal L (Click) permanece 100% intacto e em sincronismo exato, o controle fica bloqueado enquanto toca e o valor é preservado ao salvar/reabrir o setlist `.json`.
 7. **Teste de Vídeo MP4 em Janela Separada (RN-12 / RN-13 / RF-29 / RNF-18)**: Reproduzir dois `.mp4` seguidos em `Segue` e um `.mp3` depois; confirmar abertura automática sobreposta, sincronismo da letra com Seek e Pitch Shifter, troca contínua sem piscar entre os dois `.mp4`, fechamento automático ao entrar no `.mp3`/parar, fechamento manual no `X` sem cortar o áudio, operação de `Espaço`/`Esc`/`F11` com foco na janela de vídeo e respeito ao toggle global e `VID / SEM VID` por música.
-8. **Soak Test & Suíte Automatizada (RNF-02 / RNF-11 / RNF-17 / RNF-18)**: Executar `cargo test --release` confirmando `25/25` testes aprovados, `0` warnings, soak test de 30 minutos com carga RT `< 1%` e `liveaudio.exe` standalone `< 20 MB`.
+8. **Teste de Temas Claro/Escuro, Idiomas e Configurações (RF-30 / RF-31 / RNF-06 / RNF-08)**: Abrir o app em PC com Windows em tema claro e confirmar leitura nítida em `Seguir Sistema`; abrir `⚙ Configurações`, alternar entre `Seguir Sistema`, `Escuro` e `Claro` e entre `Português (Brasil)`, `English` e `Español`; confirmar atualização imediata de todos os textos, persistência após reiniciar o app e funcionamento contínuo do `Panic Stop` com o modal aberto durante reprodução.
+9. **Soak Test & Suíte Automatizada (RNF-02 / RNF-06 / RNF-11 / RNF-17 / RNF-18)**: Executar `cargo test --release` confirmando `31/31` testes aprovados (incluindo testes WCAG 2.1 AA Claro/Escuro, i18n e retrocompatibilidade de `config.json`), `0` warnings, soak test de 30 minutos com carga RT `< 1%` e `liveaudio.exe` standalone `< 20 MB`.

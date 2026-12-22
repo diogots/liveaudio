@@ -2,7 +2,9 @@
 //! Stored atomically at `%LOCALAPPDATA%\LiveAudio\config.json`.
 
 use crate::audio::WasapiMode;
+use crate::i18n::AppLanguage;
 use crate::setlist::EndBehavior;
+use crate::theme::AppTheme;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -34,6 +36,10 @@ pub struct AppConfig {
     pub video_window_size: Option<[f32; 2]>,
     #[serde(default)]
     pub video_window_fullscreen: bool,
+    #[serde(default)]
+    pub theme: AppTheme,
+    #[serde(default)]
+    pub language: AppLanguage,
 }
 
 impl Default for AppConfig {
@@ -53,6 +59,8 @@ impl Default for AppConfig {
             video_window_pos: None,
             video_window_size: None,
             video_window_fullscreen: false,
+            theme: AppTheme::default(),
+            language: AppLanguage::default(),
         }
     }
 }
@@ -88,5 +96,42 @@ impl AppConfig {
             }
             let _ = fs::rename(&tmp, &path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_legacy_config_json_deserializes_with_theme_and_language_defaults() {
+        let legacy_json = r#"{
+            "selected_device_id": "dev-1",
+            "wasapi_mode": "Exclusive",
+            "gain_l_db": -1.5,
+            "gain_r_db": 0.0,
+            "default_end_behavior": "StopAtEnd",
+            "show_soundcheck_panel": false,
+            "last_setlist_path": null
+        }"#;
+        let cfg: AppConfig =
+            serde_json::from_str(legacy_json).expect("legacy config.json must deserialize cleanly");
+        assert_eq!(cfg.theme, AppTheme::System);
+        assert_eq!(cfg.language, AppLanguage::PtBr);
+        assert!(!cfg.show_soundcheck_panel);
+        assert_eq!(cfg.gain_l_db, -1.5);
+    }
+
+    #[test]
+    fn test_config_roundtrip_persists_theme_and_language() {
+        let cfg = AppConfig {
+            theme: AppTheme::Light,
+            language: AppLanguage::Es,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&cfg).expect("serialize config");
+        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize config");
+        assert_eq!(parsed.theme, AppTheme::Light);
+        assert_eq!(parsed.language, AppLanguage::Es);
     }
 }

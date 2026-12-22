@@ -11,6 +11,7 @@
 //! - Produces a mono `Arc<Vec<f32>>` resampled to the active WASAPI sample rate, routed
 //!   EXCLUSIVELY to channel L (Click) before frame 0 of the song.
 
+use crate::i18n::AppLanguage;
 use rubato::{FftFixedIn, Resampler};
 use std::f32::consts::PI;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -28,12 +29,14 @@ pub struct TtsRequest {
     pub cache_key: String,
     pub speech_text: String,
     pub target_sample_rate: u32,
+    pub language: AppLanguage,
 }
 
 /// Completed preroll buffer returned to the UI thread.
 pub struct TtsResponse {
     pub cache_key: String,
     pub target_sample_rate: u32,
+    pub language: AppLanguage,
     pub result: Result<Arc<Vec<f32>>, String>,
 }
 
@@ -226,9 +229,13 @@ pub fn spawn_tts_worker() -> (Sender<TtsRequest>, Receiver<TtsResponse>) {
                 // Empty speech_text = background cold-start warmup (loads voice engine off UI thread).
                 if req.speech_text.trim().is_empty() {
                     #[cfg(windows)]
-                    if engine.is_none() {
-                        if let Ok(e) = WinRtTtsEngine::new() {
-                            engine = Some(e);
+                    {
+                        if engine.is_none() {
+                            if let Ok(e) = WinRtTtsEngine::new(req.language) {
+                                engine = Some(e);
+                            }
+                        } else if let Some(e) = engine.as_mut() {
+                            e.set_language(req.language);
                         }
                     }
                     continue;
@@ -238,28 +245,31 @@ pub fn spawn_tts_worker() -> (Sender<TtsRequest>, Receiver<TtsResponse>) {
                     #[cfg(windows)]
                     {
                         if engine.is_none() {
-                            match WinRtTtsEngine::new() {
+                            match WinRtTtsEngine::new(req.language) {
                                 Ok(e) => engine = Some(e),
                                 Err(err) => {
                                     let _ = worker_tx.send(TtsResponse {
                                         cache_key: req.cache_key,
                                         target_sample_rate: req.target_sample_rate,
+                                        language: req.language,
                                         result: Err(err),
                                     });
                                     continue;
                                 }
                             }
                         }
-                        match engine.as_ref() {
-                            Some(e) => e
-                                .synthesize_mono_f32(&req.speech_text, req.target_sample_rate)
-                                .map(Arc::new),
+                        match engine.as_mut() {
+                            Some(e) => {
+                                e.set_language(req.language);
+                                e.synthesize_mono_f32(&req.speech_text, req.target_sample_rate)
+                                    .map(Arc::new)
+                            }
                             None => Err("Motor TTS indisponível.".to_string()),
                         }
                     }
                     #[cfg(not(windows))]
                     {
-                        let _ = (&req.speech_text, req.target_sample_rate);
+                        let _ = (&req.speech_text, req.target_sample_rate, req.language);
                         Err("TTS nativo disponível apenas no Windows.".to_string())
                     }
                 };
@@ -268,6 +278,7 @@ pub fn spawn_tts_worker() -> (Sender<TtsRequest>, Receiver<TtsResponse>) {
                     .send(TtsResponse {
                         cache_key: req.cache_key,
                         target_sample_rate: req.target_sample_rate,
+                        language: req.language,
                         result,
                     })
                     .is_err()
@@ -285,6 +296,7 @@ pub fn spawn_tts_worker() -> (Sender<TtsRequest>, Receiver<TtsResponse>) {
 struct WinRtTtsEngine {
     synth: windows::Media::SpeechSynthesis::SpeechSynthesizer,
     com_initialized: bool,
+    active_language: Option<AppLanguage>,
 }
 
 #[cfg(windows)]
@@ -300,7 +312,7 @@ impl Drop for WinRtTtsEngine {
 
 #[cfg(windows)]
 impl WinRtTtsEngine {
-    fn new() -> Result<Self, String> {
+    fn new(language: AppLanguage) -> Result<Self, String> {
         use windows::Media::SpeechSynthesis::SpeechSynthesizer;
         use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
@@ -310,36 +322,50 @@ impl WinRtTtsEngine {
         let synth = SpeechSynthesizer::new()
             .map_err(|e| format!("Falha ao iniciar Windows SpeechSynthesizer: {e}"))?;
 
-        // Select voice priority: pt-BR (Maria/Daniel) -> any pt-* -> Windows default voice.
-        if let Ok(voices) = SpeechSynthesizer::AllVoices() {
-            let mut pt_br_voice = None;
-            let mut pt_any_voice = None;
-
-            for voice in voices {
-                if let Ok(lang) = voice.Language() {
-                    let lang_lower = lang.to_string_lossy().to_ascii_lowercase();
-                    if lang_lower == "pt-br" || lang_lower.starts_with("pt-br") {
-                        pt_br_voice = Some(voice);
-                        break;
-                    } else if pt_any_voice.is_none() && lang_lower.starts_with("pt") {
-                        pt_any_voice = Some(voice);
-                    }
-                }
-            }
-
-            if let Some(chosen) = pt_br_voice.or(pt_any_voice) {
-                let _ = synth.SetVoice(&chosen);
-            }
-        }
-
         if let Ok(opts) = synth.Options() {
             let _ = opts.SetSpeakingRate(TTS_SPEAKING_RATE);
         }
 
-        Ok(Self {
+        let mut engine = Self {
             synth,
             com_initialized,
-        })
+            active_language: None,
+        };
+        engine.set_language(language);
+        Ok(engine)
+    }
+
+    fn set_language(&mut self, language: AppLanguage) {
+        use windows::Media::SpeechSynthesis::SpeechSynthesizer;
+
+        if self.active_language == Some(language) {
+            return;
+        }
+        self.active_language = Some(language);
+
+        let (exact_prefix, family_prefix) = language.tts_voice_prefixes();
+        if let Ok(voices) = SpeechSynthesizer::AllVoices() {
+            let mut exact_voice = None;
+            let mut family_voice = None;
+
+            for voice in voices {
+                if let Ok(lang) = voice.Language() {
+                    let lang_lower = lang.to_string_lossy().to_ascii_lowercase();
+                    if lang_lower == exact_prefix || lang_lower.starts_with(exact_prefix) {
+                        exact_voice = Some(voice);
+                        break;
+                    } else if family_voice.is_none() && lang_lower.starts_with(family_prefix) {
+                        family_voice = Some(voice);
+                    }
+                }
+            }
+
+            if let Some(chosen) = exact_voice.or(family_voice) {
+                let _ = self.synth.SetVoice(&chosen);
+            } else if let Ok(default_voice) = SpeechSynthesizer::DefaultVoice() {
+                let _ = self.synth.SetVoice(&default_voice);
+            }
+        }
     }
 
     fn synthesize_mono_f32(&self, text: &str, target_sample_rate: u32) -> Result<Vec<f32>, String> {
@@ -634,7 +660,8 @@ mod tests {
     #[test]
     fn test_winrt_tts_synthesizes_pt_br_in_memory_at_48k_and_benchmark() {
         let cold_start = std::time::Instant::now();
-        let engine = WinRtTtsEngine::new().expect("WinRT SpeechSynthesizer should initialize");
+        let engine = WinRtTtsEngine::new(AppLanguage::PtBr)
+            .expect("WinRT SpeechSynthesizer should initialize");
         let init_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
 
         let t1 = std::time::Instant::now();
