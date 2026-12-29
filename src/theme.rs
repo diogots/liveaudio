@@ -68,6 +68,7 @@ pub struct StagePalette {
     pub status_danger: Color32,
     pub status_stopped: Color32,
     pub status_info: Color32,
+    pub status_cue: Color32,
     pub meta_ok: Color32,
     pub meta_lossy: Color32,
     pub meta_mono: Color32,
@@ -80,6 +81,8 @@ pub struct StagePalette {
     // Setlist card backgrounds & selection border
     pub row_default_bg: Color32,
     pub row_default_border: Color32,
+    pub row_cue_bg: Color32,
+    pub row_cue_border: Color32,
     pub row_playing_bg: Color32,
     pub row_playing_border: Color32,
     pub row_armed_bg: Color32,
@@ -92,6 +95,7 @@ pub struct StagePalette {
     pub btn_neutral: ButtonColors,
     pub btn_disabled: ButtonColors,
     pub btn_primary: ButtonColors,
+    pub btn_cue: ButtonColors,
     pub btn_play: ButtonColors,
     pub btn_stop: ButtonColors,
     pub btn_panic: ButtonColors,
@@ -166,6 +170,7 @@ impl StagePalette {
             status_danger: Color32::from_rgb(255, 134, 126),
             status_stopped: Color32::from_rgb(176, 185, 200),
             status_info: Color32::from_rgb(120, 204, 255),
+            status_cue: Color32::from_rgb(104, 220, 255),
             meta_ok: Color32::from_rgb(132, 224, 162),
             meta_lossy: Color32::from_rgb(248, 204, 96),
             meta_mono: Color32::from_rgb(255, 134, 126),
@@ -176,6 +181,8 @@ impl StagePalette {
 
             row_default_bg: Color32::from_rgb(34, 38, 49),
             row_default_border: Color32::from_rgb(54, 60, 76),
+            row_cue_bg: Color32::from_rgb(20, 46, 62),
+            row_cue_border: Color32::from_rgb(56, 146, 188),
             row_playing_bg: Color32::from_rgb(22, 64, 41),
             row_playing_border: Color32::from_rgb(54, 158, 96),
             row_armed_bg: Color32::from_rgb(28, 49, 76),
@@ -194,6 +201,10 @@ impl StagePalette {
             ),
             btn_primary: ButtonColors::new(
                 Color32::from_rgb(20, 96, 168),
+                Color32::WHITE,
+            ),
+            btn_cue: ButtonColors::new(
+                Color32::from_rgb(12, 96, 120),
                 Color32::WHITE,
             ),
             btn_play: ButtonColors::new(
@@ -314,6 +325,7 @@ impl StagePalette {
             status_danger: Color32::from_rgb(180, 28, 34),
             status_stopped: Color32::from_rgb(71, 85, 105),
             status_info: Color32::from_rgb(12, 82, 164),
+            status_cue: Color32::from_rgb(8, 92, 130),
             meta_ok: Color32::from_rgb(18, 106, 56),
             meta_lossy: Color32::from_rgb(138, 70, 0),
             meta_mono: Color32::from_rgb(180, 28, 34),
@@ -324,6 +336,8 @@ impl StagePalette {
 
             row_default_bg: Color32::from_rgb(241, 245, 249),
             row_default_border: Color32::from_rgb(203, 213, 225),
+            row_cue_bg: Color32::from_rgb(224, 242, 254),
+            row_cue_border: Color32::from_rgb(2, 132, 199),
             row_playing_bg: Color32::from_rgb(220, 252, 231),
             row_playing_border: Color32::from_rgb(22, 163, 74),
             row_armed_bg: Color32::from_rgb(219, 234, 254),
@@ -342,6 +356,10 @@ impl StagePalette {
             ),
             btn_primary: ButtonColors::new(
                 Color32::from_rgb(18, 96, 174),
+                Color32::WHITE,
+            ),
+            btn_cue: ButtonColors::new(
+                Color32::from_rgb(12, 98, 124),
                 Color32::WHITE,
             ),
             btn_play: ButtonColors::new(
@@ -582,7 +600,9 @@ mod tests {
         let main_surfaces = [
             ("window_bg", p.window_bg),
             ("panel_bg", p.panel_bg),
+            ("surface_elevated", p.surface_elevated),
             ("row_default_bg", p.row_default_bg),
+            ("row_cue_bg", p.row_cue_bg),
             ("row_playing_bg", p.row_playing_bg),
             ("row_armed_bg", p.row_armed_bg),
             ("row_next_bg", p.row_next_bg),
@@ -624,6 +644,13 @@ mod tests {
         assert_wcag_aa(theme_name, "status_stopped on panel_bg", p.status_stopped, p.panel_bg, 4.5);
         assert_wcag_aa(theme_name, "status_stopped on row_default_bg", p.status_stopped, p.row_default_bg, 4.5);
         assert_wcag_aa(theme_name, "status_info on panel_bg", p.status_info, p.panel_bg, 4.5);
+        assert_wcag_aa(theme_name, "status_info on surface_elevated", p.status_info, p.surface_elevated, 4.5);
+        assert_wcag_aa(theme_name, "status_warning on surface_elevated", p.status_warning, p.surface_elevated, 4.5);
+        assert_wcag_aa(theme_name, "status_cue on panel_bg", p.status_cue, p.panel_bg, 4.5);
+        assert_wcag_aa(theme_name, "status_cue on row_cue_bg", p.status_cue, p.row_cue_bg, 4.5);
+        assert_wcag_aa(theme_name, "status_cue on row_playing_bg", p.status_cue, p.row_playing_bg, 4.5);
+        assert_wcag_aa(theme_name, "status_cue on row_armed_bg", p.status_cue, p.row_armed_bg, 4.5);
+        assert_wcag_aa(theme_name, "status_cue on row_next_bg", p.status_cue, p.row_next_bg, 4.5);
 
         // Metadata badges on all row card variants (>= 4.5:1)
         for (surf_name, bg) in [
@@ -646,6 +673,7 @@ mod tests {
             ("btn_neutral", p.btn_neutral),
             ("btn_disabled", p.btn_disabled),
             ("btn_primary", p.btn_primary),
+            ("btn_cue", p.btn_cue),
             ("btn_play", p.btn_play),
             ("btn_stop", p.btn_stop),
             ("btn_panic", p.btn_panic),

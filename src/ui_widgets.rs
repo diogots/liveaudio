@@ -25,6 +25,8 @@ pub enum IconKind {
     StopEnd,
     Search,
     Settings,
+    AudioCue,
+    Edit,
 }
 
 /// Draw a crisp geometric vector icon inside `rect`.
@@ -191,6 +193,70 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, kind: IconKind, color: Co
                 let p1 = Pos2::new(c.x + cos_a * tooth_end, c.y + sin_a * tooth_end);
                 painter.line_segment([p0, p1], stroke);
             }
+        }
+        IconKind::AudioCue => {
+            // Crisp speaker + sound waves icon indicating L-only spoken audio cue
+            let body = vec![
+                Pos2::new(c.x - r * 0.90, c.y - r * 0.34),
+                Pos2::new(c.x - r * 0.42, c.y - r * 0.34),
+                Pos2::new(c.x + r * 0.06, c.y - r * 0.78),
+                Pos2::new(c.x + r * 0.06, c.y + r * 0.78),
+                Pos2::new(c.x - r * 0.42, c.y + r * 0.34),
+                Pos2::new(c.x - r * 0.90, c.y + r * 0.34),
+            ];
+            painter.add(egui::Shape::convex_polygon(body, color, Stroke::NONE));
+            // Inner & outer acoustic wave brackets on the right
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + r * 0.34, c.y - r * 0.38),
+                    Pos2::new(c.x + r * 0.50, c.y),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + r * 0.50, c.y),
+                    Pos2::new(c.x + r * 0.34, c.y + r * 0.38),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + r * 0.64, c.y - r * 0.68),
+                    Pos2::new(c.x + r * 0.90, c.y),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + r * 0.90, c.y),
+                    Pos2::new(c.x + r * 0.64, c.y + r * 0.68),
+                ],
+                thin,
+            );
+        }
+        IconKind::Edit => {
+            // Diagonal pencil icon for editing a cue in-place
+            let tip = Pos2::new(c.x - r * 0.78, c.y + r * 0.78);
+            let shaft_lo = Pos2::new(c.x - r * 0.42, c.y + r * 0.42);
+            let shaft_hi = Pos2::new(c.x + r * 0.68, c.y - r * 0.68);
+            painter.line_segment([shaft_lo, shaft_hi], stroke);
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - r * 0.58, c.y + r * 0.26),
+                    Pos2::new(c.x + r * 0.50, c.y - r * 0.82),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - r * 0.26, c.y + r * 0.58),
+                    Pos2::new(c.x + r * 0.82, c.y - r * 0.50),
+                ],
+                thin,
+            );
+            painter.line_segment([tip, Pos2::new(c.x - r * 0.58, c.y + r * 0.26)], thin);
+            painter.line_segment([tip, Pos2::new(c.x - r * 0.26, c.y + r * 0.58)], thin);
         }
     }
 }

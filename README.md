@@ -6,7 +6,7 @@
 
 ### Player Desktop Nativo em Rust para Disparo de VS em Show (`L = Click/Guia` | `R = VS Mono`)
 
-**Zero travamentos • Zero estalos • Zero vazamento de Click no PA • Executável único de 8,7 MB**
+**Zero travamentos • Zero estalos • Zero vazamento de Click no PA • Executável único de 8,9 MB**
 
 [![Release](https://img.shields.io/github/v/release/diogots/liveaudio?style=for-the-badge&color=22c55e&label=Download)](https://github.com/diogots/liveaudio/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows_10%2F11-x64_Standalone-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/diogots/liveaudio/releases/latest)
@@ -16,7 +16,7 @@
 
 <br/>
 
-[**⬇️ Baixar `liveaudio.exe` (v1.4.0 — 100% Portátil)**](https://github.com/diogots/liveaudio/releases/latest) • [**📖 Guia Rápido de Palco**](./docs/GUIA_DE_PALCO.md) • [**📋 Requisitos & Regras**](./docs/REQUISITOS.md) • [**💼 Licença Comercial**](./COMMERCIAL_LICENSE.md)
+[**⬇️ Baixar `liveaudio.exe` (v1.5.0 — 100% Portátil)**](https://github.com/diogots/liveaudio/releases/latest) • [**📖 Guia Rápido de Palco**](./docs/GUIA_DE_PALCO.md) • [**📋 Requisitos & Regras**](./docs/REQUISITOS.md) • [**💼 Licença Comercial**](./COMMERCIAL_LICENSE.md)
 
 </div>
 
@@ -96,7 +96,8 @@ Cada funcionalidade do **LiveAudio** nasceu diretamente de um problema chato que
 - **Como o LiveAudio resolve → Anti-Suspensão + Trava de Palco + `.exe` 100% Portátil**:
   - Bloqueia automaticamente suspensão e desligamento de tela enquanto aberto (`SetThreadExecutionState`).
   - **Travar Palco (*Stage Lock*)** bloqueia alterações de dispositivo, reordenação e configurações contra toques acidentais.
-  - Compilado com **`+crt-static`** em **1 único `liveaudio.exe` de `8,7 MB`**: jogue num pendrive e rode em qualquer Windows 10/11 (64-bit) sem instalador, sem DLLs extras e sem internet.
+  - Compilado com **`+crt-static`** em **1 único `liveaudio.exe` de `8,9 MB`**: jogue num pendrive e rode em qualquer Windows 10/11 (64-bit) sem instalador, sem DLLs extras e sem internet.
+  - **Setlists Portáveis (Pendrive e Rede)**: salva **caminhos relativos** a partir do `.json` com fallback bidirecional (relativo ↔ absoluto) e suporte a compartilhamentos UNC (`\\servidor\pasta`) — copie a pasta do show para outro PC e tudo abre sem refazer a lista.
 
 ### 13. 🌗 *"Show de dia / notebook em tema claro (ou equipe em inglês/espanhol) — e a tela fica ilegível!"*
 - **O perrengue**: Instalar um player pensado apenas para tema escuro em um Windows configurado no tema claro (ou tocar em palco aberto sob luz solar) costuma deixar textos invisíveis ou com contraste péssimo. Além disso, bandas e técnicos fora do Brasil precisam operar na própria língua.
@@ -105,13 +106,29 @@ Cada funcionalidade do **LiveAudio** nasceu diretamente de um problema chato que
   - **Internacionalização instantânea**: alterne entre **Português (Brasil)**, **English** e **Español** em tempo real — atualizando toda a interface, títulos das janelas e até a prioridade de voz do pré-roll falado no Click (TTS).
   - Acessível pelo botão **Configurações** no cabeçalho (inclusive sob *Travar Palco*, sem nunca bloquear `Panic Stop`), com salvamento automático em `config.json`.
 
+### 14. 🎧 *"A banda precisa lembrar de trocar o violão, mudar afinação ou dar um aviso entre duas músicas — sem o público ouvir!"*
+- **O perrengue**: Entre uma música e outra, sempre há recados técnicos críticos (*"trocar violão para Ré"*, *"falar com o público agora"*, *"entrar direto no 4"*). Falar no microfone vaza pro PA, e gravar arquivos de áudio separados para cada aviso toma tempo.
+- **Como o LiveAudio resolve → `Orientação L` (Avisos falados via TTS exclusivos no Canal L)**:
+  - Insira, edite e reordene cartões diferenciados **`[GUIA L]`** diretamente entre as músicas da setlist, digitando livremente o recado (lido integralmente sem cortar em vírgulas ou traços), com velocidade configurável (`1.0x`, `1.25x` ou `1.5x`) e ajuste de ganho individual **`Guia L` (`-12` a `+6 dB`)**.
+  - **100% isolado no fone (L)**: sintetizado offline em memória (WinRT) com o canal **R (PA) em silêncio absoluto (`0.0` / `-∞ dBFS`)**.
+  - **Pausa segura por padrão**: cada orientação entra configurada em **`Pausar (Stop at End)`** (aguarda `PLAY` para a próxima música), podendo ser alternada individualmente para **`Segue`** (respeitando o `Intervalo` configurado) e salva dentro do próprio `.json` da setlist.
+
+### 15. ⏳ *"Quanto tempo de show ainda falta — e que horas a gente vai terminar?!"*
+- **O perrengue**: O contratante deu 1h30 de palco e, no meio do repertório, ninguém sabe se precisa cortar músicas ou colocar bis para fechar no horário combinado.
+- **Como o LiveAudio resolve → Tempo Estimado de Show, Restante e Horário de Término (ETA)**:
+  - No cabeçalho da Lista de Execução, o LiveAudio exibe ao vivo **`Show: HH:MM:SS • Restam: MM:SS • Termina ~HH:MM`**, atualizando em tempo real conforme a faixa avança, considerando músicas (com silêncio final cortado), orientações L e intervalos em modo `Segue`.
+  - **Sondagem ultrarrápida (*header-only*) em background**: um worker dedicado (`liveaudio-probe-worker`) lê apenas os cabeçalhos dos arquivos (`symphonia` + Media Foundation `MF_PD_DURATION`, **`0` decodificação PCM** e **`0%` CPU RT**), exibindo a duração individual em cada card da lista quase instantaneamente.
+
 ---
 
 ## ⚡ Comparativo Rápido
 
-| Critério de Palco | Players Comuns | DAWs Completas | **🎚️ LiveAudio v1.4** |
+| Critério de Palco | Players Comuns | DAWs Completas | **🎚️ LiveAudio v1.5** |
 | :--- | :---: | :---: | :---: |
 | **Isolamento L/R via WASAPI Exclusive** | ❌ Mixer Windows | ⚠️ Config complexa | ✅ **Nativo + Botões Testar L / R** |
+| **Orientações faladas entre músicas (só no L)** | ❌ | ⚠️ Gravar áudio à mão | ✅ **Cartões `[GUIA L]` via TTS offline (`R = 0.0`)** |
+| **Tempo de show, tempo restante e horário de término** | ⚠️ Só duração simples | ⚠️ Manual na timeline | ✅ **Total + Restante ao vivo + `Termina ~HH:MM` (Probe *header-only*)** |
+| **Setlists portáveis (Pendrive / Rede UNC)** | ❌ Caminhos absolutos | ❌ Projetos pesados | ✅ **Caminhos relativos + fallback bidirecional** |
 | **Vídeo `.mp4` com letra (janela automática)** | ⚠️ Perde isolamento/fila | ❌ Pesado / complexo | ✅ **Sobreposta (720p) sincronizada ao WASAPI (`0%` RT)** |
 | **Ajuste de tom (`-6..+6 st`) só no VS (R)** | ❌ Muda BPM / distorce Click | ⚠️ Complexo / pesado | ✅ **Phase Vocoder Off-RT (`0%` CPU RT, `0` drift)** |
 | **Temas Claro / Escuro (WCAG AA) + Idiomas** | ⚠️ Contraste inconsistente | ⚠️ Complexo | ✅ **Claro / Escuro / Sistema + PT-BR / EN / ES** |
@@ -122,7 +139,7 @@ Cada funcionalidade do **LiveAudio** nasceu diretamente de um problema chato que
 | **Clicar em outra música durante o show** | ❌ Corta a música atual! | ⚠️ Complexo | ✅ **Enfileira como PRÓXIMA sem corte** |
 | **Segurar fila pro cantor falar** | ❌ | ❌ Manual | ✅ **Botão `ESPERAR / ▶ RETOMAR` (1 toque)** |
 | **Formatos `WMA`, `MP3`, `WAV`, `FLAC`, `M4A`, `MP4`** | ✅ | ⚠️ Sem WMA/MP4 leve | ✅ **Todos nativos (Symphonia + Media Foundation)** |
-| **Peso / Instalação no PC de palco** | Instalador + DLLs | Gigabytes + Licença | ✅ **1 único `.exe` portátil de 8,7 MB** |
+| **Peso / Instalação no PC de palco** | Instalador + DLLs | Gigabytes + Licença | ✅ **1 único `.exe` portátil de 8,9 MB** |
 | **Uso de CPU Real-Time (48 kHz / 256 frames)** | Instável | Alto | ✅ **`< 1%` RT CPU • `0 XRUNs`** |
 
 ---
@@ -134,7 +151,8 @@ flowchart LR
     A["🎵 VS Estéreo Splitado\nWAV • FLAC • MP3 • WMA • M4A • MP4"] --> B["⚙️ Decoder Background\nsymphonia + Media Foundation\nResampler rubato (48 kHz)\nDetecção de Silêncio Final (só R)"]
     A -->|"Trilha de vídeo .mp4\n(streaming sob demanda)"| V["🎬 Video Worker (Media Foundation)\nTeto 720p • Frame Drop • Seek\nJanela Separada Sobreposta (F11)"]
     B -->|"pitch != 0 st\n(só R; L zero-copy)"| P["🎼 Pitch Worker Off-RT\nPhase Vocoder STFT (realfft)\n+ SincFixedIn (0-sample drift)"]
-    T["🗣️ Worker TTS Offline\nWinRT OneCore (1,5x em memória)\nCorte por ',' ou '-'"] -->|"Pré-roll exclusivo L"| C
+    T["🗣️ Worker TTS Offline\nWinRT OneCore em memória\nPré-roll 1,5x + Orientações L"] -->|"Exclusivo L (R = 0.0)"| C
+    PR["⏱️ Probe Worker (Header-Only)\nDuração Total • Restante • ETA"] -.->|"Metadados (0 PCM)"| A
     B -->|"pitch == 0 st (bypass)"| C["🧠 Engine Hard-Real-Time Rust\nCallback Lock-Free (rtrb)\nMaster Clock WASAPI"]
     P --> C
     C -.->|"position_frames (lock-free)"| V
@@ -150,7 +168,7 @@ flowchart LR
 
 ## ⬇️ Download e Uso Rápido
 
-1. Baixe **`liveaudio.exe`** na página de [**Releases (v1.4.0)**](https://github.com/diogots/liveaudio/releases/latest).
+1. Baixe **`liveaudio.exe`** na página de [**Releases (v1.5.0)**](https://github.com/diogots/liveaudio/releases/latest).
 2. Execute o `liveaudio.exe` *(na 1ª vez em outro PC, se o Windows SmartScreen aparecer, clique em **Mais informações → Executar assim mesmo**)*.
 3. Se quiser ajustar o **Tema** (*Seguir Sistema*, *Escuro* ou *Claro*) ou o **Idioma** (*Português-BR*, *English* ou *Español*), clique em **`⚙ Configurações`** no topo esquerdo.
 4. Selecione sua placa em **WASAPI Exclusive**, confira o cabeamento com **`TESTAR L (CLICK)`** e **`TESTAR R (VS)`**, escolha suas opções de automação (*Pular silêncio final*, *Anunciar nome no Click*, *Intervalo*) e adicione suas músicas.
@@ -188,14 +206,14 @@ Pré-requisitos no Windows: **Rust (`rustup`)** + **Visual Studio 2022 C++ Build
 git clone https://github.com/diogots/liveaudio.git
 cd liveaudio
 
-# Rodar todos os 31 testes (inclui soak test 30 min @ 48 kHz, WAV/MP3/WMA/MP4, silêncio R, TTS WinRT, Pitch, Vídeo 720p, contraste WCAG Claro/Escuro e i18n)
+# Rodar todos os 42 testes (soak test 30 min @ 48 kHz, WAV/MP3/WMA/MP4 decode + probe, silêncio R, TTS WinRT + Orientações L, Pitch, Vídeo 720p, portabilidade, duração/ETA, WCAG Claro/Escuro e i18n)
 cargo test --release
 
 # Gerar o executável único 100% standalone (target\release\liveaudio.exe)
 cargo build --release
 ```
 
-> **Benchmarks automatizados (`cargo test --release`)**: **31/31 testes aprovados** sem warnings — validação matemática WCAG 2.1 AA de todos os pares de cor nos temas Claro e Escuro, integridade das traduções PT-BR/EN/ES, retrocompatibilidade de `config.json`, varredura de 10 s de silêncio final em **`~1,4 ms`**, síntese TTS em memória em **`~13–50 ms`** (`~180 KB`/faixa), decodificação de vídeo H.264 1080p→720p em streaming (`3,5 MB`/frame, `0%` CPU RT), transposição de 4 min @ 48 kHz mono em background (`0%` CPU RT, `0-sample drift`), e *soak test* de **30 minutos contínuos de DSP a 48 kHz** abaixo de **`< 0,3%` de carga RT**.
+> **Benchmarks automatizados (`cargo test --release`)**: **42/42 testes aprovados** sem warnings — validação matemática WCAG 2.1 AA de todos os pares de cor nos temas Claro e Escuro, integridade das traduções PT-BR/EN/ES, portabilidade relativa/UNC e retrocompatibilidade de `.json`, sondagem *header-only* de duração (`WAV`/`MP3`/`WMA`/`MP4`) e cálculo de ETA com virada de meia-noite, varredura de 10 s de silêncio final em **`~1,4 ms`**, síntese TTS em memória (pré-roll e orientações L com `R = 0.0`), decodificação de vídeo H.264 1080p→720p em streaming (`3,5 MB`/frame, `0%` CPU RT), transposição de 4 min @ 48 kHz mono em background (`0%` CPU RT, `0-sample drift`), e *soak test* de **30 minutos contínuos de DSP a 48 kHz** abaixo de **`< 0,3%` de carga RT**.
 
 ---
 

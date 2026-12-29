@@ -79,6 +79,39 @@ pub fn detect_trailing_silence_end_frame(right: &[f32], sample_rate: u32) -> usi
     total
 }
 
+/// Fast header-only audio duration probe (zero PCM decoding, ~0 MB RAM).
+///
+/// Strategy:
+/// - `.wma`/`.asf` -> Windows Media Foundation `MF_PD_DURATION`.
+/// - Other formats -> `symphonia` header (`n_frames` / `time_base`) -> Windows MF fallback ->
+///   fast `symphonia` packet-header scan fallback.
+pub fn probe_audio_duration(path: &Path) -> Result<f64, String> {
+    if !path.is_file() {
+        return Err(format!("Arquivo não encontrado: {}", path.display()));
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if ext == "wma" || ext == "asf" {
+        return wma_mf::probe_duration_media_foundation(path);
+    }
+
+    if let Ok(dur) = symphonia_dec::probe_duration_symphonia(path) {
+        return Ok(dur);
+    }
+
+    #[cfg(windows)]
+    if let Ok(dur) = wma_mf::probe_duration_media_foundation(path) {
+        return Ok(dur);
+    }
+
+    symphonia_dec::probe_duration_symphonia_packet_scan(path)
+}
+
 /// Decode any supported audio file (`.wav`, `.flac`, `.mp3`, `.wma`, `.m4a`, `.ogg`)
 /// and resample to `target_sample_rate` while strictly preserving L/R separation.
 pub fn decode_audio_file(path: &Path, target_sample_rate: u32) -> Result<DecodedTrack, String> {
@@ -429,5 +462,60 @@ mod tests {
             detect_trailing_silence_end_frame(&all_silent, sr),
             all_silent.len()
         );
+    }
+
+    #[test]
+    fn test_probe_audio_duration_wav_mp3_wma_mp4_without_decoding() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let cases: &[(&str, &[&str], bool)] = &[
+            ("wav", &["-c:a", "pcm_s16le"], false),
+            ("mp3", &["-c:a", "libmp3lame", "-b:a", "192k"], false),
+            #[cfg(windows)]
+            ("wma", &["-c:a", "wmav2", "-b:a", "192k"], false),
+            ("mp4", &["-c:v", "mpeg4", "-c:a", "aac", "-b:a", "128k"], true),
+        ];
+
+        for &(ext, codec_args, with_video) in cases {
+            let path = std::env::temp_dir().join(format!("liveaudio_probe_test.{ext}"));
+            let mut cmd = Command::new("ffmpeg");
+            cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
+            if with_video {
+                cmd.args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=black:s=320x240:r=24:d=2.5",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=48000:duration=2.5",
+                ])
+                .args(codec_args)
+                .args(["-shortest"])
+                .arg(&path);
+            } else {
+                cmd.args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=48000:duration=2.5",
+                ])
+                .args(codec_args)
+                .arg(&path);
+            }
+            let status = cmd.status().expect("ffmpeg probe fixture");
+            assert!(status.success(), "ffmpeg failed generating probe fixture {ext}");
+
+            let probed = probe_audio_duration(&path)
+                .unwrap_or_else(|e| panic!("probe_audio_duration failed for {ext}: {e}"));
+            let _ = std::fs::remove_file(&path);
+
+            assert!(
+                (2.35..=2.70).contains(&probed),
+                "unexpected probed duration for {ext}: {probed:.3}s (expected ~2.5s)"
+            );
+        }
     }
 }

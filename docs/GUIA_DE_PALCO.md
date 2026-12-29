@@ -1,4 +1,4 @@
-# Guia Rápido de Palco & Soundcheck — LiveAudio v1.4.0
+# Guia Rápido de Palco & Soundcheck — LiveAudio v1.5.0
 
 Manual prático para preparar o notebook Windows, conferir o isolamento **L (Click) / R (VS)** na passagem de som e operar o show 100% pelo teclado ou touchscreen com máxima segurança.
 
@@ -38,10 +38,13 @@ Manual prático para preparar o notebook Windows, conferir o isolamento **L (Cli
 4. Pare o Teste L e clique em **`TESTAR R (VS)`**:
    - Confirme que o tom toca **somente no PA / mesa de som** e ajuste o ganho de entrada da mesa para deixar margem limpa (*headroom*).
 5. Carregue seu setlist salvo (**Abrir Setlist `.json`**) ou adicione as faixas da noite.
+   - *Portabilidade (Pendrive / Rede)*: ao salvar o `.json` na mesma pasta (ou pasta-irmã/pai) das músicas, o LiveAudio grava **caminhos relativos** a partir do `.json` com fallback automático. Você pode copiar a pasta inteira do show para um pendrive ou compartilhamento de rede (`\\servidor\pasta`) e abrir em qualquer notebook sem refazer o setlist.
+   - *Controle de Duração do Show*: no topo da Lista de Execução, acompanhe em tempo real **`Show` (tempo total estimado)**, **`Restam` (tempo restante a partir da faixa atual)** e **`Termina ~HH:MM` (horário previsto de término)** — já considerando orientações L, silêncio final cortado e intervalos `Segue`, além da duração individual em cada card.
 6. Configure suas opções de automação na coluna direita conforme o formato do show:
    - **Padrão ao fim**: `Pausar (Stop at End)` ou `Auto-Próxima (Segue)` + **`Intervalo`** (`0.0–30.0 s`) se quiser um respiro automático entre faixas emendadas.
    - **`Pular silêncio final (VS)`**: ativo para eliminar sobras longas de silêncio ou click-only no fim dos arquivos (com margem segura de `400 ms` no canal R).
    - **`Anunciar nome no Click (1,5x)`**: dê Play em uma faixa de teste e confirme que a voz falando o título toca **exclusivamente nos fones (L)** com **silêncio absoluto no PA (R)**.
+   - **`Orientação L` (Avisos falados entre músicas)**: clique em **`Orientação L`** na barra da Lista de Execução para inserir avisos de palco entre faixas (ex.: *"Trocar violão para Ré, entrar direto no quatro"*), escolhendo velocidade (`1.0x`, `1.25x` ou `1.5x`) e ganho individual (`Guia L`). As orientações saem **100% no canal L (Fone)** com **silêncio absoluto no PA (R)**, pausam automaticamente ao fim (`Stop at End`, alternável para `Segue` respeitando o `Intervalo` configurado) e são salvas dentro do `.json` da setlist.
    - **`Tom VS (R)` (`-6` a `+6 st`)**: se o cantor precisar baixar ou subir o tom de alguma música, ajuste na linha da faixa (salvo no `.json`) ou no controle rápido `Tom VS (R)` **antes de dar Play** — apenas o Canal R (VS) é transposto, mantendo o Click (L) intacto e no mesmo BPM.
    - **`Exibir vídeo (MP4)`**: para playbacks `.mp4` com letra no monitor, mantenha a opção ativa (ou alterne individualmente em **`VID` / `SEM VID`** na linha da música). Dê Play em 1 `.mp4` no soundcheck, posicione/redimensione a janela sobreposta (ou aperte **`F11`** para tela cheia / arraste para um 2º monitor) — o LiveAudio lembra a posição automaticamente. Fechar no **`X`** oculta só o vídeo sem jamais cortar o áudio no PA!
 7. Dê play em 1 música real com o **Mute L** e depois **Mute R** para confirmar isolamento total; se alguma faixa `.mp3`/`.wma` mostrar o aviso `Lossy`, confira no PA se não há leve vazamento de *Joint Stereo* no arquivo original.

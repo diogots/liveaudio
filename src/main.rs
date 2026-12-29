@@ -33,9 +33,15 @@ use crate::audio::{
 use crate::config::AppConfig;
 use crate::i18n::{strings, AppLanguage};
 use crate::ipc::{InstanceRole, IpcEvent, SingleInstanceGuard};
-use crate::setlist::{EndBehavior, QueueAction, ShowQueue};
+use crate::setlist::{
+    compute_eta_hh_mm, format_duration_hms, local_time_hms, EndBehavior, QueueAction, ShowQueue,
+    DEFAULT_CUE_SPEAKING_RATE,
+};
 use crate::theme::{AppTheme, StagePalette};
-use crate::tts::{clean_title_for_speech, spawn_tts_worker, TtsRequest, TtsResponse};
+use crate::tts::{
+    build_left_only_cue_track, clean_title_for_speech, spawn_tts_worker, TtsRequest, TtsResponse,
+    TTS_SPEAKING_RATE,
+};
 use crate::ui_widgets::{
     draw_seek_scrubber, draw_vu_meter, generate_app_icon, paint_icon, vector_icon_button,
     vector_text_button, IconKind,
@@ -80,8 +86,26 @@ struct PendingTtsPlay {
     tts_key: String,
     language: AppLanguage,
     track: Arc<DecodedTrack>,
+    trim_l_linear: f32,
     trim_r_linear: f32,
     requested_at: Instant,
+}
+
+struct PendingCueSynthesis {
+    entry_id: u64,
+    cache_key: String,
+    language: AppLanguage,
+    purpose: DecodePurpose,
+}
+
+struct CueEditorState {
+    editing_entry_id: Option<u64>,
+    title: String,
+    text: String,
+    speaking_rate: f32,
+    insert_after_anchor: bool,
+    error_msg: Option<String>,
+    focus_text_requested: bool,
 }
 
 struct PendingSegueGap {
@@ -110,6 +134,7 @@ struct LiveAudioApp {
     engine_status_msg: String,
     show_soundcheck_panel: bool,
     show_settings_dialog: bool,
+    cue_editor: Option<CueEditorState>,
     theme: AppTheme,
     language: AppLanguage,
     stage_locked: bool,
@@ -144,6 +169,10 @@ struct LiveAudioApp {
 
     decode_tx: Sender<DecodeRequest>,
     decode_rx: Receiver<DecodeResponse>,
+    probe_tx: Sender<PathBuf>,
+    probe_rx: Receiver<(PathBuf, Result<f64, String>)>,
+    duration_cache: HashMap<PathBuf, f64>,
+    probing_paths: HashSet<PathBuf>,
     pitch_tx: Sender<PitchRequest>,
     pitch_rx: Receiver<PitchResponse>,
     tts_tx: Sender<TtsRequest>,
@@ -152,6 +181,8 @@ struct LiveAudioApp {
     tts_cache_order: VecDeque<(String, u32, AppLanguage)>,
     tts_in_flight: HashSet<(String, u32, AppLanguage)>,
     pending_tts_play: Option<PendingTtsPlay>,
+    pending_cue_synth: Option<PendingCueSynthesis>,
+    synthesizing_cue_ids: HashSet<u64>,
     pending_segue_gap: Option<PendingSegueGap>,
     last_error: Option<String>,
 
@@ -188,8 +219,22 @@ impl LiveAudioApp {
 
         let (decode_tx, worker_rx) = mpsc::channel::<DecodeRequest>();
         let (worker_tx, decode_rx) = mpsc::channel::<DecodeResponse>();
+        let (probe_tx, probe_worker_rx) = mpsc::channel::<PathBuf>();
+        let (probe_worker_tx, probe_rx) = mpsc::channel::<(PathBuf, Result<f64, String>)>();
         let (pitch_tx, pitch_rx) = spawn_pitch_worker();
         let (tts_tx, tts_rx) = spawn_tts_worker();
+
+        thread::Builder::new()
+            .name("liveaudio-probe-worker".to_string())
+            .spawn(move || {
+                while let Ok(path) = probe_worker_rx.recv() {
+                    let res = decoder::probe_audio_duration(&path);
+                    if probe_worker_tx.send((path, res)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("Failed to spawn duration probe worker thread");
 
         thread::Builder::new()
             .name("liveaudio-decoder-worker".to_string())
@@ -223,6 +268,7 @@ impl LiveAudioApp {
             engine_status_msg: String::new(),
             show_soundcheck_panel: saved_cfg.show_soundcheck_panel,
             show_settings_dialog: false,
+            cue_editor: None,
             theme: saved_cfg.theme,
             language: saved_cfg.language,
             stage_locked: false,
@@ -255,6 +301,10 @@ impl LiveAudioApp {
             scrub_preview: None,
             decode_tx,
             decode_rx,
+            probe_tx,
+            probe_rx,
+            duration_cache: HashMap::new(),
+            probing_paths: HashSet::new(),
             pitch_tx,
             pitch_rx,
             tts_tx,
@@ -263,6 +313,8 @@ impl LiveAudioApp {
             tts_cache_order: VecDeque::new(),
             tts_in_flight: HashSet::new(),
             pending_tts_play: None,
+            pending_cue_synth: None,
+            synthesizing_cue_ids: HashSet::new(),
             pending_segue_gap: None,
             last_error: None,
             gain_l_db: saved_cfg.gain_l_db,
@@ -282,6 +334,7 @@ impl LiveAudioApp {
                 speech_text: String::new(),
                 target_sample_rate: app.current_sample_rate(),
                 language: app.language,
+                speaking_rate: TTS_SPEAKING_RATE,
             });
         }
 
@@ -292,12 +345,52 @@ impl LiveAudioApp {
         } else if let Some(ref setlist_path) = app.last_setlist_path.clone() {
             if setlist_path.is_file() {
                 if let Ok(action) = app.queue.load_from_file(setlist_path) {
+                    app.queue_duration_probes();
                     app.execute_queue_action(action);
                 }
             }
         }
 
         app
+    }
+
+    /// Enqueue fast header-only duration probes for any song entries lacking a duration yet.
+    fn queue_duration_probes(&mut self) {
+        let mut to_probe: Vec<PathBuf> = Vec::new();
+        for entry in &mut self.queue.entries {
+            if entry.is_audio_cue() || entry.missing_on_disk {
+                continue;
+            }
+            if entry.cached_duration_sec.is_none() {
+                if let Some(&dur) = self.duration_cache.get(&entry.path) {
+                    entry.cached_duration_sec = Some(dur);
+                } else if !self.probing_paths.contains(&entry.path) {
+                    self.probing_paths.insert(entry.path.clone());
+                    to_probe.push(entry.path.clone());
+                }
+            }
+        }
+        for path in to_probe {
+            let _ = self.probe_tx.send(path);
+        }
+    }
+
+    /// Receive completed background header-only duration probes without blocking the UI.
+    fn poll_probes(&mut self) {
+        while let Ok((path, result)) = self.probe_rx.try_recv() {
+            self.probing_paths.remove(&path);
+            if let Ok(dur) = result {
+                if dur.is_finite() && dur > 0.0 {
+                    self.duration_cache.insert(path.clone(), dur);
+                    for entry in &mut self.queue.entries {
+                        if !entry.is_audio_cue() && entry.path == path {
+                            entry.cached_duration_sec = Some(dur);
+                            entry.missing_on_disk = false;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn persist_config(&self) {
@@ -374,6 +467,8 @@ impl LiveAudioApp {
                     self.tts_cache_order.clear();
                     self.tts_in_flight.clear();
                     self.pending_tts_play = None;
+                    self.pending_cue_synth = None;
+                    self.synthesizing_cue_ids.clear();
                 }
                 self.pending_segue_gap = None;
 
@@ -412,6 +507,7 @@ impl LiveAudioApp {
                         self.last_setlist_path = Some(setlist_path.clone());
                         self.persist_config();
                         self.last_error = None;
+                        self.queue_duration_probes();
                         self.execute_queue_action(action);
                     }
                     Err(e) => self.last_error = Some(e),
@@ -428,6 +524,7 @@ impl LiveAudioApp {
         if !audio_paths.is_empty() {
             let playing = self.is_actively_playing();
             let action = self.queue.add_files(audio_paths, playing);
+            self.queue_duration_probes();
             self.execute_queue_action(action);
         }
     }
@@ -506,9 +603,33 @@ impl LiveAudioApp {
                 speech_text: speech.clone(),
                 target_sample_rate: sr,
                 language: lang,
+                speaking_rate: TTS_SPEAKING_RATE,
             });
         }
         Some(speech)
+    }
+
+    fn request_cue_tts_synthesis(
+        &mut self,
+        entry_id: u64,
+        cache_key: String,
+        speech_text: String,
+        speaking_rate: f32,
+    ) {
+        let sr = self.current_sample_rate();
+        let lang = self.language;
+        let key = (cache_key.clone(), sr, lang);
+        self.synthesizing_cue_ids.insert(entry_id);
+        if !self.tts_cache.contains_key(&key) && !self.tts_in_flight.contains(&key) {
+            self.tts_in_flight.insert(key);
+            let _ = self.tts_tx.send(TtsRequest {
+                cache_key,
+                speech_text,
+                target_sample_rate: sr,
+                language: lang,
+                speaking_rate: speaking_rate as f64,
+            });
+        }
     }
 
     fn cached_preroll_for_title(&self, title: &str) -> Option<Arc<Vec<f32>>> {
@@ -543,6 +664,7 @@ impl LiveAudioApp {
         entry_id: u64,
         title: &str,
         track: Arc<DecodedTrack>,
+        trim_l_linear: f32,
         trim_r_linear: f32,
     ) {
         self.pending_tts_play = None;
@@ -552,6 +674,7 @@ impl LiveAudioApp {
             if let Some(eng) = &mut self.engine {
                 eng.send(AudioCommand::LoadAndPlay {
                     track,
+                    trim_l_linear,
                     trim_r_linear,
                     preroll_l: None,
                 });
@@ -563,6 +686,7 @@ impl LiveAudioApp {
             if let Some(eng) = &mut self.engine {
                 eng.send(AudioCommand::LoadAndPlay {
                     track,
+                    trim_l_linear,
                     trim_r_linear,
                     preroll_l: Some(pre),
                 });
@@ -576,12 +700,14 @@ impl LiveAudioApp {
                 tts_key,
                 language: self.language,
                 track,
+                trim_l_linear,
                 trim_r_linear,
                 requested_at: Instant::now(),
             });
         } else if let Some(eng) = &mut self.engine {
             eng.send(AudioCommand::LoadAndPlay {
                 track,
+                trim_l_linear,
                 trim_r_linear,
                 preroll_l: None,
             });
@@ -592,10 +718,20 @@ impl LiveAudioApp {
         if !self.tts_preroll_enabled {
             return;
         }
-        if let Some(cur_title) = self.queue.current_entry().map(|e| e.title.clone()) {
+        if let Some(cur_title) = self
+            .queue
+            .current_entry()
+            .filter(|e| !e.is_audio_cue())
+            .map(|e| e.title.clone())
+        {
             let _ = self.request_tts_for_title(&cur_title);
         }
-        if let Some(next_title) = self.queue.next_entry().map(|e| e.title.clone()) {
+        if let Some(next_title) = self
+            .queue
+            .next_entry()
+            .filter(|e| !e.is_audio_cue())
+            .map(|e| e.title.clone())
+        {
             let _ = self.request_tts_for_title(&next_title);
         }
     }
@@ -609,6 +745,77 @@ impl LiveAudioApp {
             match resp.result {
                 Ok(buf) => {
                     self.store_tts_in_cache(key, Arc::clone(&buf));
+
+                    // Refresh metadata & clear loading indicator for any matching L-only cue entries.
+                    if resp.target_sample_rate == cur_sr && resp.language == self.language {
+                        let cue_matches: Vec<(usize, u64, String)> = self
+                            .queue
+                            .entries
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, e)| {
+                                (e.cue_tts_cache_key().as_deref() == Some(resp.cache_key.as_str()))
+                                    .then_some((i, e.id, e.title.clone()))
+                            })
+                            .collect();
+                        for (i, eid, title) in cue_matches {
+                            self.synthesizing_cue_ids.remove(&eid);
+                            let cue_track =
+                                build_left_only_cue_track(&title, Arc::clone(&buf), cur_sr);
+                            if let Some(entry) = self.queue.entries.get_mut(i) {
+                                entry.cached_duration_sec = Some(cue_track.metadata.duration_sec);
+                                entry.metadata = Some(cue_track.metadata.clone());
+                                entry.missing_on_disk = false;
+                            }
+                        }
+                    }
+
+                    // Complete any pending L-only cue PlayNow / ArmOnly trigger.
+                    let should_fire_cue = self.pending_cue_synth.as_ref().is_some_and(|p| {
+                        p.cache_key == resp.cache_key
+                            && p.language == resp.language
+                            && resp.target_sample_rate == cur_sr
+                    });
+                    if should_fire_cue {
+                        if let Some(pending) = self.pending_cue_synth.take() {
+                            if let Some((title, trim_l_db)) = self
+                                .queue
+                                .current_entry()
+                                .filter(|e| e.id == pending.entry_id && e.is_audio_cue())
+                                .map(|e| (e.title.clone(), e.trim_l_db))
+                            {
+                                let cue_track =
+                                    build_left_only_cue_track(&title, Arc::clone(&buf), cur_sr);
+                                let trim_l_linear = db_to_linear(trim_l_db);
+                                match pending.purpose {
+                                    DecodePurpose::PlayNow => {
+                                        self.test_tone = TestToneChannel::Off;
+                                        if let Some(eng) = &mut self.engine {
+                                            eng.send(AudioCommand::LoadAndPlay {
+                                                track: cue_track,
+                                                trim_l_linear,
+                                                trim_r_linear: 1.0,
+                                                preroll_l: None,
+                                            });
+                                        }
+                                    }
+                                    DecodePurpose::ArmOnly => {
+                                        if !self.is_actively_playing() {
+                                            if let Some(eng) = &mut self.engine {
+                                                eng.send(AudioCommand::LoadActiveTrack {
+                                                    track: cue_track,
+                                                    trim_l_linear,
+                                                    trim_r_linear: 1.0,
+                                                    preroll_l: None,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    DecodePurpose::PreloadOnly => {}
+                                }
+                            }
+                        }
+                    }
 
                     let should_fire = self.pending_tts_play.as_ref().is_some_and(|p| {
                         p.tts_key == resp.cache_key
@@ -625,6 +832,7 @@ impl LiveAudioApp {
                                 if let Some(eng) = &mut self.engine {
                                     eng.send(AudioCommand::LoadAndPlay {
                                         track: pending.track,
+                                        trim_l_linear: pending.trim_l_linear,
                                         trim_r_linear: pending.trim_r_linear,
                                         preroll_l: Some(buf),
                                     });
@@ -633,7 +841,20 @@ impl LiveAudioApp {
                         }
                     }
                 }
-                Err(_) => {
+                Err(err) => {
+                    // Clear any synthesizing cue badges matching this failed key.
+                    for entry in &self.queue.entries {
+                        if entry.cue_tts_cache_key().as_deref() == Some(resp.cache_key.as_str()) {
+                            self.synthesizing_cue_ids.remove(&entry.id);
+                        }
+                    }
+                    if self.pending_cue_synth.as_ref().is_some_and(|p| {
+                        p.cache_key == resp.cache_key && p.language == resp.language
+                    }) {
+                        self.pending_cue_synth = None;
+                        self.last_error = Some(err);
+                    }
+
                     // Fail-safe: if TTS fails (e.g. stripped OS without voices), play immediately without preroll.
                     let should_fallback = self
                         .pending_tts_play
@@ -649,6 +870,7 @@ impl LiveAudioApp {
                                 if let Some(eng) = &mut self.engine {
                                     eng.send(AudioCommand::LoadAndPlay {
                                         track: pending.track,
+                                        trim_l_linear: pending.trim_l_linear,
                                         trim_r_linear: pending.trim_r_linear,
                                         preroll_l: None,
                                     });
@@ -679,6 +901,7 @@ impl LiveAudioApp {
                     if let Some(eng) = &mut self.engine {
                         eng.send(AudioCommand::LoadAndPlay {
                             track: pending.track,
+                            trim_l_linear: pending.trim_l_linear,
                             trim_r_linear: pending.trim_r_linear,
                             preroll_l,
                         });
@@ -701,18 +924,26 @@ impl LiveAudioApp {
         entry_id: u64,
         title: &str,
         track: Arc<DecodedTrack>,
+        trim_l_linear: f32,
         trim_r_linear: f32,
         purpose: DecodePurpose,
     ) {
         match purpose {
             DecodePurpose::PlayNow => {
-                self.fire_load_and_play_or_wait_tts(entry_id, title, track, trim_r_linear);
+                self.fire_load_and_play_or_wait_tts(
+                    entry_id,
+                    title,
+                    track,
+                    trim_l_linear,
+                    trim_r_linear,
+                );
             }
             DecodePurpose::ArmOnly => {
                 let preroll_l = self.cached_preroll_for_title(title);
                 if let Some(eng) = &mut self.engine {
                     eng.send(AudioCommand::LoadActiveTrack {
                         track,
+                        trim_l_linear,
                         trim_r_linear,
                         preroll_l,
                     });
@@ -774,8 +1005,71 @@ impl LiveAudioApp {
             return;
         };
         let entry_id = entry.id;
-        let path = entry.path.clone();
         let title = entry.title.clone();
+
+        // Spoken L-only stage orientation cue (synthesized offline via WinRT TTS, R = 0.0).
+        if entry.is_audio_cue() {
+            let cue_text = entry.cue_text().unwrap_or_default().to_string();
+            let speaking_rate = entry.cue_speaking_rate();
+            let Some(cache_key) = entry.cue_tts_cache_key() else {
+                return;
+            };
+            let trim_l_linear = db_to_linear(entry.trim_l_db);
+            let sr = self.current_sample_rate();
+            let lang = self.language;
+
+            if purpose != DecodePurpose::PreloadOnly {
+                self.pending_tts_play = None;
+                self.pending_cue_synth = None;
+            }
+
+            if let Some(samples_l) = self.tts_cache.get(&(cache_key.clone(), sr, lang)).cloned() {
+                self.synthesizing_cue_ids.remove(&entry_id);
+                let cue_track = build_left_only_cue_track(&title, samples_l, sr);
+                if let Some(e) = self.queue.entries.get_mut(idx) {
+                    e.cached_duration_sec = Some(cue_track.metadata.duration_sec);
+                    e.metadata = Some(cue_track.metadata.clone());
+                    e.missing_on_disk = false;
+                }
+                match purpose {
+                    DecodePurpose::PlayNow => {
+                        self.test_tone = TestToneChannel::Off;
+                        if let Some(eng) = &mut self.engine {
+                            eng.send(AudioCommand::LoadAndPlay {
+                                track: cue_track,
+                                trim_l_linear,
+                                trim_r_linear: 1.0,
+                                preroll_l: None,
+                            });
+                        }
+                    }
+                    DecodePurpose::ArmOnly => {
+                        if let Some(eng) = &mut self.engine {
+                            eng.send(AudioCommand::LoadActiveTrack {
+                                track: cue_track,
+                                trim_l_linear,
+                                trim_r_linear: 1.0,
+                                preroll_l: None,
+                            });
+                        }
+                    }
+                    DecodePurpose::PreloadOnly => {}
+                }
+            } else {
+                if purpose != DecodePurpose::PreloadOnly {
+                    self.pending_cue_synth = Some(PendingCueSynthesis {
+                        entry_id,
+                        cache_key: cache_key.clone(),
+                        language: lang,
+                        purpose,
+                    });
+                }
+                self.request_cue_tts_synthesis(entry_id, cache_key, cue_text, speaking_rate);
+            }
+            return;
+        }
+
+        let path = entry.path.clone();
         let trim_r_linear = db_to_linear(entry.trim_r_db);
         let pitch_st = entry
             .pitch_semitones
@@ -786,6 +1080,7 @@ impl LiveAudioApp {
 
         if purpose != DecodePurpose::PreloadOnly {
             self.pending_tts_play = None;
+            self.pending_cue_synth = None;
         }
 
         // Fast path 1: pitched variant already ready in RAM cache (< 1 ms instant trigger!).
@@ -796,7 +1091,7 @@ impl LiveAudioApp {
                     e.metadata = Some(pitched.metadata.clone());
                     e.missing_on_disk = false;
                 }
-                self.deliver_ready_track(entry_id, &title, pitched, trim_r_linear, purpose);
+                self.deliver_ready_track(entry_id, &title, pitched, 1.0, trim_r_linear, purpose);
                 return;
             }
         }
@@ -809,7 +1104,7 @@ impl LiveAudioApp {
             }
             if pitch_st == 0 {
                 self.pitching_entry_ids.remove(&entry_id);
-                self.deliver_ready_track(entry_id, &title, base, trim_r_linear, purpose);
+                self.deliver_ready_track(entry_id, &title, base, 1.0, trim_r_linear, purpose);
             } else {
                 // Zero disk I/O: pitch shift directly from base RAM buffer in background worker.
                 self.request_pitch_shift(entry_id, path, base, pitch_st, purpose);
@@ -871,6 +1166,7 @@ impl LiveAudioApp {
                                     matched_entry_id,
                                     &matched_title,
                                     track,
+                                    1.0,
                                     trim_r_linear,
                                 );
                             }
@@ -880,6 +1176,7 @@ impl LiveAudioApp {
                                     if let Some(eng) = &mut self.engine {
                                         eng.send(AudioCommand::LoadActiveTrack {
                                             track,
+                                            trim_l_linear: 1.0,
                                             trim_r_linear,
                                             preroll_l,
                                         });
@@ -943,6 +1240,10 @@ impl LiveAudioApp {
                 Ok(track) => {
                     self.last_error = None;
                     let meta = track.metadata.clone();
+                    if meta.duration_sec.is_finite() && meta.duration_sec > 0.0 {
+                        self.duration_cache
+                            .insert(resp.path.clone(), meta.duration_sec);
+                    }
                     let mut matched_trim_db = 0.0f32;
                     let mut matched_title = meta.title.clone();
                     let mut matched_entry_id = resp.entry_id;
@@ -952,6 +1253,7 @@ impl LiveAudioApp {
 
                     for (i, entry) in self.queue.entries.iter_mut().enumerate() {
                         if entry.id == resp.entry_id || entry.path == resp.path {
+                            entry.cached_duration_sec = Some(meta.duration_sec);
                             entry.metadata = Some(meta.clone());
                             entry.missing_on_disk = false;
                             if self.queue.current_index == Some(i) {
@@ -982,6 +1284,7 @@ impl LiveAudioApp {
                                 matched_entry_id,
                                 &matched_title,
                                 track,
+                                1.0,
                                 trim_r_linear,
                                 resp.purpose,
                             );
@@ -994,6 +1297,7 @@ impl LiveAudioApp {
                                 matched_entry_id,
                                 &matched_title,
                                 pitched,
+                                1.0,
                                 trim_r_linear,
                                 resp.purpose,
                             );
@@ -1074,19 +1378,17 @@ impl LiveAudioApp {
         } else if let Some(eng) = &mut self.engine {
             self.video_segue_keep_alive_until = None;
             self.pending_tts_play = None;
+            self.pending_cue_synth = None;
             eng.send(AudioCommand::Stop);
         }
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context, state: TransportState) {
-        if ctx.wants_keyboard_input() {
-            return;
-        }
         let is_playing = state != TransportState::Stopped;
 
-        // While the Settings dialog is open, only allow emergency Panic Stop (F12 always,
-        // Esc when playing) or closing the dialog with Esc when stopped.
-        if self.show_settings_dialog {
+        // While a modal dialog (Settings or Cue Editor) is open, only allow emergency Panic Stop
+        // (F12 always, Esc when playing) or closing the dialog with Esc when stopped.
+        if self.show_settings_dialog || self.cue_editor.is_some() {
             let (esc, f12) = ctx.input(|i| {
                 (
                     i.key_pressed(egui::Key::Escape),
@@ -1097,13 +1399,19 @@ impl LiveAudioApp {
                 self.video_segue_keep_alive_until = None;
                 self.pending_segue_gap = None;
                 self.pending_tts_play = None;
+                self.pending_cue_synth = None;
                 self.test_tone = TestToneChannel::Off;
                 if let Some(eng) = &mut self.engine {
                     eng.send(AudioCommand::PanicStop);
                 }
             } else if esc {
                 self.show_settings_dialog = false;
+                self.cue_editor = None;
             }
+            return;
+        }
+
+        if ctx.wants_keyboard_input() {
             return;
         }
 
@@ -1159,6 +1467,7 @@ impl LiveAudioApp {
             self.video_segue_keep_alive_until = None;
             self.pending_segue_gap = None;
             self.pending_tts_play = None;
+            self.pending_cue_synth = None;
             self.test_tone = TestToneChannel::Off;
             if let Some(eng) = &mut self.engine {
                 eng.send(AudioCommand::PanicStop);
@@ -1587,6 +1896,14 @@ impl LiveAudioApp {
                                 .color(palette.status_info),
                         );
                     }
+                    if !self.synthesizing_cue_ids.is_empty() {
+                        ui.label(
+                            RichText::new(t.synthesizing_cue_status)
+                                .italics()
+                                .size(12.5)
+                                .color(palette.status_cue),
+                        );
+                    }
                 });
 
                 ui.add_space(4.0);
@@ -1665,6 +1982,7 @@ impl LiveAudioApp {
                         self.video_segue_keep_alive_until = None;
                         self.pending_segue_gap = None;
                         self.pending_tts_play = None;
+                        self.pending_cue_synth = None;
                         if let Some(eng) = &mut self.engine {
                             eng.send(AudioCommand::Stop);
                         }
@@ -1709,6 +2027,7 @@ impl LiveAudioApp {
                         self.video_segue_keep_alive_until = None;
                         self.pending_segue_gap = None;
                         self.pending_tts_play = None;
+                        self.pending_cue_synth = None;
                         self.test_tone = TestToneChannel::Off;
                         if let Some(eng) = &mut self.engine {
                             eng.send(AudioCommand::PanicStop);
@@ -1854,93 +2173,102 @@ impl LiveAudioApp {
                     }
                 });
 
-                // Quick Pitch Control for active song's R (VS) channel (adjusted before PLAY).
+                // Quick Pitch Control for active song's R (VS) channel (hidden for L-only audio cues).
                 if let Some(cur_idx) = self.queue.current_index {
-                    let cur_pitch = self
+                    let cur_is_cue = self
                         .queue
                         .entries
                         .get(cur_idx)
-                        .map(|e| e.pitch_semitones)
-                        .unwrap_or(0);
-                    let can_edit_pitch = !self.stage_locked && !is_playing;
-                    let mut new_pitch = cur_pitch;
+                        .is_some_and(|e| e.is_audio_cue());
+                    if !cur_is_cue {
+                        let cur_pitch = self
+                            .queue
+                            .entries
+                            .get(cur_idx)
+                            .map(|e| e.pitch_semitones)
+                            .unwrap_or(0);
+                        let can_edit_pitch = !self.stage_locked && !is_playing;
+                        let mut new_pitch = cur_pitch;
 
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(t.pitch_vs_label)
-                                .size(12.5)
-                                .color(palette.text_secondary),
-                        );
-                        ui.add_enabled_ui(can_edit_pitch, |ui| {
-                            if ui
-                                .add_enabled(
-                                    cur_pitch > MIN_PITCH_SEMITONES,
-                                    egui::Button::new(RichText::new("-1").strong())
-                                        .min_size(Vec2::new(36.0, 28.0)),
-                                )
-                                .on_hover_text(t.pitch_down_tooltip)
-                                .clicked()
-                            {
-                                new_pitch = (cur_pitch - 1).clamp(MIN_PITCH_SEMITONES, MAX_PITCH_SEMITONES);
-                            }
-
-                            let pitch_label = if cur_pitch > 0 {
-                                format!("+{cur_pitch} st")
-                            } else {
-                                format!("{cur_pitch} st")
-                            };
-                            let pitch_color = if cur_pitch == 0 {
-                                palette.text_primary
-                            } else {
-                                palette.status_info
-                            };
+                        ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(pitch_label)
-                                    .monospace()
-                                    .strong()
-                                    .size(14.0)
-                                    .color(pitch_color),
+                                RichText::new(t.pitch_vs_label)
+                                    .size(12.5)
+                                    .color(palette.text_secondary),
                             );
-
-                            if ui
-                                .add_enabled(
-                                    cur_pitch < MAX_PITCH_SEMITONES,
-                                    egui::Button::new(RichText::new("+1").strong())
-                                        .min_size(Vec2::new(36.0, 28.0)),
-                                )
-                                .on_hover_text(t.pitch_up_tooltip)
-                                .clicked()
-                            {
-                                new_pitch = (cur_pitch + 1).clamp(MIN_PITCH_SEMITONES, MAX_PITCH_SEMITONES);
-                            }
-
-                            if cur_pitch != 0
-                                && ui
-                                    .add(
-                                        egui::Button::new("0 st")
-                                            .min_size(Vec2::new(42.0, 28.0)),
+                            ui.add_enabled_ui(can_edit_pitch, |ui| {
+                                if ui
+                                    .add_enabled(
+                                        cur_pitch > MIN_PITCH_SEMITONES,
+                                        egui::Button::new(RichText::new("-1").strong())
+                                            .min_size(Vec2::new(36.0, 28.0)),
                                     )
-                                    .on_hover_text(t.pitch_reset_tooltip)
+                                    .on_hover_text(t.pitch_down_tooltip)
                                     .clicked()
-                            {
-                                new_pitch = 0;
+                                {
+                                    new_pitch = (cur_pitch - 1)
+                                        .clamp(MIN_PITCH_SEMITONES, MAX_PITCH_SEMITONES);
+                                }
+
+                                let pitch_label = if cur_pitch > 0 {
+                                    format!("+{cur_pitch} st")
+                                } else {
+                                    format!("{cur_pitch} st")
+                                };
+                                let pitch_color = if cur_pitch == 0 {
+                                    palette.text_primary
+                                } else {
+                                    palette.status_info
+                                };
+                                ui.label(
+                                    RichText::new(pitch_label)
+                                        .monospace()
+                                        .strong()
+                                        .size(14.0)
+                                        .color(pitch_color),
+                                );
+
+                                if ui
+                                    .add_enabled(
+                                        cur_pitch < MAX_PITCH_SEMITONES,
+                                        egui::Button::new(RichText::new("+1").strong())
+                                            .min_size(Vec2::new(36.0, 28.0)),
+                                    )
+                                    .on_hover_text(t.pitch_up_tooltip)
+                                    .clicked()
+                                {
+                                    new_pitch = (cur_pitch + 1)
+                                        .clamp(MIN_PITCH_SEMITONES, MAX_PITCH_SEMITONES);
+                                }
+
+                                if cur_pitch != 0
+                                    && ui
+                                        .add(
+                                            egui::Button::new("0 st")
+                                                .min_size(Vec2::new(42.0, 28.0)),
+                                        )
+                                        .on_hover_text(t.pitch_reset_tooltip)
+                                        .clicked()
+                                {
+                                    new_pitch = 0;
+                                }
+                            });
+
+                            if is_playing {
+                                ui.label(
+                                    RichText::new(t.pitch_stop_to_edit)
+                                        .size(11.0)
+                                        .color(palette.text_muted),
+                                );
                             }
                         });
 
-                        if is_playing {
-                            ui.label(
-                                RichText::new(t.pitch_stop_to_edit)
-                                    .size(11.0)
-                                    .color(palette.text_muted),
-                            );
+                        if new_pitch != cur_pitch {
+                            if let Some(entry) = self.queue.entries.get_mut(cur_idx) {
+                                entry.pitch_semitones = new_pitch;
+                            }
+                            self.dispatch_entry_load(cur_idx, DecodePurpose::ArmOnly);
                         }
-                    });
-
-                    if new_pitch != cur_pitch {
-                        if let Some(entry) = self.queue.entries.get_mut(cur_idx) {
-                            entry.pitch_semitones = new_pitch;
-                        }
-                        self.dispatch_entry_load(cur_idx, DecodePurpose::ArmOnly);
                     }
                 }
             });
@@ -1952,6 +2280,7 @@ impl LiveAudioApp {
         &mut self,
         ui: &mut egui::Ui,
         palette: &StagePalette,
+        snap: Option<crate::audio::TelemetrySnapshot>,
         is_playing: bool,
     ) {
         let t = strings(self.language);
@@ -1970,7 +2299,30 @@ impl LiveAudioApp {
                 self.queue.entries.len()
             };
 
-            ui.horizontal(|ui| {
+            let current_elapsed_sec = snap
+                .map(|s| {
+                    let sr = s.sample_rate.max(1) as f64;
+                    let total = s.total_frames as f64 / sr;
+                    if let Some(preview) = self.scrub_preview {
+                        total * (preview as f64).clamp(0.0, 1.0)
+                    } else {
+                        s.position_frames as f64 / sr
+                    }
+                })
+                .unwrap_or(0.0);
+            let active_gap_rem = self.pending_segue_gap.as_ref().map(|g| {
+                g.fire_at
+                    .saturating_duration_since(Instant::now())
+                    .as_secs_f64()
+            });
+            let show_sum = self.queue.estimate_show_duration(
+                self.trim_trailing_silence,
+                self.inter_song_gap_sec,
+                current_elapsed_sec,
+                active_gap_rem,
+            );
+
+            ui.horizontal_wrapped(|ui| {
                 let heading_text =
                     t.format_setlist_heading(self.queue.entries.len(), matching_count, is_filtered);
                 ui.heading(
@@ -1980,6 +2332,87 @@ impl LiveAudioApp {
                         .color(palette.text_primary),
                 );
             });
+
+            // Estimated total show time, remaining time from active track, and projected end time (ETA).
+            if !self.queue.entries.is_empty()
+                && (show_sum.total_sec > 0.0 || show_sum.pending_probe_count > 0)
+            {
+                let approx_prefix = if show_sum.pending_probe_count > 0 || show_sum.missing_count > 0
+                {
+                    "~"
+                } else {
+                    ""
+                };
+                let total_str = format_duration_hms(show_sum.total_sec);
+                let rem_str = format_duration_hms(show_sum.remaining_sec);
+                let eta_str = local_time_hms().and_then(|(h, m, s)| {
+                    (show_sum.remaining_sec > 0.5).then(|| {
+                        let (eh, em) = compute_eta_hh_mm(h, m, s, show_sum.remaining_sec);
+                        format!("{eh:02}:{em:02}")
+                    })
+                });
+
+                egui::Frame::NONE
+                    .fill(palette.surface_elevated)
+                    .stroke(egui::Stroke::new(1.0_f32, palette.border_subtle))
+                    .corner_radius(5.0)
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        let resp = ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} {approx_prefix}{total_str}",
+                                    t.show_total_label
+                                ))
+                                .monospace()
+                                .strong()
+                                .size(13.0)
+                                .color(palette.text_primary),
+                            );
+                            ui.label(
+                                RichText::new("•")
+                                    .size(13.0)
+                                    .color(palette.text_muted),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} {approx_prefix}{rem_str}",
+                                    t.show_remaining_label
+                                ))
+                                .monospace()
+                                .strong()
+                                .size(13.0)
+                                .color(palette.status_info),
+                            );
+                            if let Some(eta) = eta_str {
+                                ui.label(
+                                    RichText::new("•")
+                                        .size(13.0)
+                                        .color(palette.text_muted),
+                                );
+                                ui.label(
+                                    RichText::new(format!("{}{eta}", t.show_eta_label))
+                                        .monospace()
+                                        .strong()
+                                        .size(13.0)
+                                        .color(palette.text_secondary),
+                                );
+                            }
+                            if show_sum.pending_probe_count > 0 {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "⏳ {} ({})",
+                                        t.show_probing_label, show_sum.pending_probe_count
+                                    ))
+                                    .italics()
+                                    .size(11.5)
+                                    .color(palette.status_warning),
+                                );
+                            }
+                        });
+                        resp.response.on_hover_text(t.show_duration_tooltip);
+                    });
+            }
 
             // Toolbar with crisp Painter-drawn vector icons!
             ui.horizontal_wrapped(|ui| {
@@ -2008,6 +2441,29 @@ impl LiveAudioApp {
                 if vector_text_button(
                     ui,
                     palette,
+                    IconKind::AudioCue,
+                    t.add_cue_btn,
+                    Vec2::new(124.0, 38.0),
+                    palette.btn_cue,
+                    !self.stage_locked,
+                )
+                .on_hover_text(t.add_cue_tooltip)
+                .clicked()
+                {
+                    self.cue_editor = Some(CueEditorState {
+                        editing_entry_id: None,
+                        title: String::new(),
+                        text: String::new(),
+                        speaking_rate: DEFAULT_CUE_SPEAKING_RATE,
+                        insert_after_anchor: !self.queue.entries.is_empty(),
+                        error_msg: None,
+                        focus_text_requested: true,
+                    });
+                }
+
+                if vector_text_button(
+                    ui,
+                    palette,
                     IconKind::FolderOpen,
                     t.open_setlist_btn,
                     Vec2::new(124.0, 38.0),
@@ -2025,6 +2481,7 @@ impl LiveAudioApp {
                                 self.last_setlist_path = Some(path);
                                 self.persist_config();
                                 self.last_error = None;
+                                self.queue_duration_probes();
                                 self.execute_queue_action(action);
                             }
                             Err(e) => self.last_error = Some(e),
@@ -2255,11 +2712,13 @@ impl LiveAudioApp {
             ui.separator();
 
             let mut clicked_row: Option<usize> = None;
+            let mut edit_cue_idx: Option<usize> = None;
             let mut cycle_behavior_idx: Option<usize> = None;
             let mut cycle_video_idx: Option<usize> = None;
             let mut move_up_idx: Option<usize> = None;
             let mut move_down_idx: Option<usize> = None;
             let mut remove_idx: Option<usize> = None;
+            let mut updated_active_trim_l_db: Option<f32> = None;
             let mut updated_active_trim_db: Option<f32> = None;
             let mut updated_pitch_idx: Option<usize> = None;
 
@@ -2318,6 +2777,8 @@ impl LiveAudioApp {
                     }
 
                     let search_query = self.setlist_search.clone();
+                    let active_sr = self.current_sample_rate();
+                    let active_lang = self.language;
                     for (idx, entry) in self.queue.entries.iter_mut().enumerate() {
                         if is_filtered && !entry.matches_query(&search_query) {
                             continue;
@@ -2325,8 +2786,16 @@ impl LiveAudioApp {
                         let is_cur = current_idx == Some(idx);
                         let is_next = next_idx == Some(idx);
                         let is_selected = selected_idx == Some(idx);
-                        let is_loading = self.decoding_entry_ids.contains(&entry.id);
-                        let is_cached = self.decoded_cache.contains_key(&entry.path);
+                        let is_cue = entry.is_audio_cue();
+                        let is_loading = self.decoding_entry_ids.contains(&entry.id)
+                            || self.synthesizing_cue_ids.contains(&entry.id);
+                        let is_cached = if is_cue {
+                            entry.cue_tts_cache_key().is_some_and(|k| {
+                                self.tts_cache.contains_key(&(k, active_sr, active_lang))
+                            })
+                        } else {
+                            self.decoded_cache.contains_key(&entry.path)
+                        };
 
                         let (row_fill, row_border) = if is_cur && is_playing {
                             (palette.row_playing_bg, palette.row_playing_border)
@@ -2334,6 +2803,8 @@ impl LiveAudioApp {
                             (palette.row_armed_bg, palette.row_armed_border)
                         } else if is_next {
                             (palette.row_next_bg, palette.row_next_border)
+                        } else if is_cue {
+                            (palette.row_cue_bg, palette.row_cue_border)
                         } else {
                             (palette.row_default_bg, palette.row_default_border)
                         };
@@ -2349,7 +2820,7 @@ impl LiveAudioApp {
                             .corner_radius(6.0)
                             .inner_margin(egui::Margin::symmetric(8, 6))
                             .show(ui, |ui| {
-                                // Top line of song card: Play/Select title button + vector action buttons
+                                // Top line of row card: Play/Select title button + vector action buttons
                                 ui.horizontal(|ui| {
                                     let badge = if entry.missing_on_disk {
                                         (t.badge_missing, palette.status_danger)
@@ -2365,6 +2836,19 @@ impl LiveAudioApp {
                                         (t.badge_queue, palette.status_stopped)
                                     };
 
+                                    if is_cue {
+                                        let (cue_icon_rect, _) = ui.allocate_exact_size(
+                                            Vec2::new(18.0, 18.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        paint_icon(
+                                            ui.painter(),
+                                            cue_icon_rect,
+                                            IconKind::AudioCue,
+                                            palette.status_cue,
+                                        );
+                                    }
+
                                     let title_btn = egui::Button::new(
                                         RichText::new(format!("{:02}. {}", idx + 1, entry.title))
                                             .strong()
@@ -2372,7 +2856,7 @@ impl LiveAudioApp {
                                             .color(palette.text_primary),
                                     )
                                     .frame(false)
-                                    .min_size(Vec2::new(140.0, 34.0));
+                                    .min_size(Vec2::new(120.0, 34.0));
 
                                     if ui
                                         .add(title_btn)
@@ -2384,6 +2868,15 @@ impl LiveAudioApp {
                                         .clicked()
                                     {
                                         clicked_row = Some(idx);
+                                    }
+
+                                    if is_cue {
+                                        ui.label(
+                                            RichText::new(format!("[{}]", t.badge_cue_l))
+                                                .strong()
+                                                .size(11.5)
+                                                .color(palette.status_cue),
+                                        );
                                     }
 
                                     ui.label(
@@ -2487,6 +2980,22 @@ impl LiveAudioApp {
                                                 cycle_behavior_idx = Some(idx);
                                             }
 
+                                            // Edit button for L-only audio cues (disabled while locked or actively playing this cue).
+                                            if is_cue
+                                                && vector_icon_button(
+                                                    ui,
+                                                    palette,
+                                                    IconKind::Edit,
+                                                    Vec2::new(32.0, 32.0),
+                                                    palette.btn_neutral,
+                                                    can_edit && !(is_cur && is_playing),
+                                                    t.edit_cue_tooltip,
+                                                )
+                                                .clicked()
+                                            {
+                                                edit_cue_idx = Some(idx);
+                                            }
+
                                             // Per-song MP4 video window override toggle (only shown on .mp4/.m4v entries).
                                             if entry.is_video_file() {
                                                 let eff_vid = entry
@@ -2541,74 +3050,133 @@ impl LiveAudioApp {
                                     );
                                 });
 
-                                // Second compact line: metadata badge + per-song VS (R) trim
+                                // Second compact line: metadata badge + per-entry trim / pitch
                                 ui.horizontal(|ui| {
-                                    if let Some(meta) = &entry.metadata {
-                                        let saved_sec =
-                                            (meta.duration_sec - meta.trimmed_duration_sec).max(0.0);
-                                        let dur = if self.trim_trailing_silence
-                                            && meta.trimmed_duration_sec > 0.0
-                                            && saved_sec >= 1.0
-                                        {
-                                            format!(
-                                                "{} (-{}s)",
-                                                format_mm_ss(meta.trimmed_duration_sec),
-                                                saved_sec.round() as u64
-                                            )
-                                        } else {
-                                            format_mm_ss(meta.duration_sec)
-                                        };
-                                        let tag = if meta.is_mono_warning {
-                                            format!("{dur} | {}", t.mono_only_r_tag)
-                                        } else if meta.is_lossy {
-                                            format!("{dur} | {} (Lossy)", meta.codec)
-                                        } else {
-                                            format!(
-                                                "{dur} | {} {}k",
-                                                meta.codec,
-                                                meta.original_sample_rate / 1000
-                                            )
-                                        };
-                                        let tag_color = if meta.is_mono_warning {
-                                            palette.meta_mono
-                                        } else if meta.is_lossy {
-                                            palette.meta_lossy
-                                        } else {
-                                            palette.meta_ok
-                                        };
-                                        ui.label(RichText::new(tag).size(11.5).color(tag_color));
-                                    } else if is_cached {
-                                        ui.label(
-                                            RichText::new("RAM OK")
-                                                .size(11.0)
-                                                .color(palette.meta_ok),
+                                    if is_cue {
+                                        let rate = entry.cue_speaking_rate();
+                                        let dur_part = entry
+                                            .metadata
+                                            .as_ref()
+                                            .map(|m| format!("{} | ", format_mm_ss(m.duration_sec)))
+                                            .unwrap_or_default();
+                                        let cue_tag = format!(
+                                            "{dur_part}TTS {:.2}x | {}",
+                                            rate, t.cue_only_l_tag
                                         );
-                                    }
+                                        ui.label(
+                                            RichText::new(cue_tag)
+                                                .size(11.5)
+                                                .color(palette.status_cue),
+                                        );
 
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui
-                                                .add_enabled(
-                                                    !self.stage_locked,
-                                                    egui::DragValue::new(&mut entry.trim_r_db)
-                                                        .range(-12.0..=6.0)
-                                                        .speed(0.1)
-                                                        .prefix("VS ")
-                                                        .suffix(" dB"),
-                                                )
-                                                .changed()
-                                                && is_cur
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.stage_locked,
+                                                        egui::DragValue::new(&mut entry.trim_l_db)
+                                                            .range(-12.0..=6.0)
+                                                            .speed(0.1)
+                                                            .prefix(t.cue_trim_l_prefix)
+                                                            .suffix(" dB"),
+                                                    )
+                                                    .on_hover_text(t.cue_trim_l_tooltip)
+                                                    .changed()
+                                                    && is_cur
+                                                {
+                                                    updated_active_trim_l_db =
+                                                        Some(entry.trim_l_db);
+                                                }
+                                            },
+                                        );
+                                    } else {
+                                        if let Some(meta) = &entry.metadata {
+                                            let saved_sec =
+                                                (meta.duration_sec - meta.trimmed_duration_sec)
+                                                    .max(0.0);
+                                            let dur = if self.trim_trailing_silence
+                                                && meta.trimmed_duration_sec > 0.0
+                                                && saved_sec >= 1.0
                                             {
-                                                updated_active_trim_db = Some(entry.trim_r_db);
-                                            }
+                                                format!(
+                                                    "{} (-{}s)",
+                                                    format_mm_ss(meta.trimmed_duration_sec),
+                                                    saved_sec.round() as u64
+                                                )
+                                            } else {
+                                                format_mm_ss(meta.duration_sec)
+                                            };
+                                            let tag = if meta.is_mono_warning {
+                                                format!("{dur} | {}", t.mono_only_r_tag)
+                                            } else if meta.is_lossy {
+                                                format!("{dur} | {} (Lossy)", meta.codec)
+                                            } else {
+                                                format!(
+                                                    "{dur} | {} {}k",
+                                                    meta.codec,
+                                                    meta.original_sample_rate / 1000
+                                                )
+                                            };
+                                            let tag_color = if meta.is_mono_warning {
+                                                palette.meta_mono
+                                            } else if meta.is_lossy {
+                                                palette.meta_lossy
+                                            } else {
+                                                palette.meta_ok
+                                            };
+                                            ui.label(
+                                                RichText::new(tag).size(11.5).color(tag_color),
+                                            );
+                                        } else if let Some(dur) = entry.cached_duration_sec {
+                                            let dur_lbl = if is_cached {
+                                                format!("{} | RAM OK", format_mm_ss(dur))
+                                            } else {
+                                                format_mm_ss(dur)
+                                            };
+                                            ui.label(
+                                                RichText::new(dur_lbl)
+                                                    .size(11.5)
+                                                    .color(if is_cached {
+                                                        palette.meta_ok
+                                                    } else {
+                                                        palette.text_secondary
+                                                    }),
+                                            );
+                                        } else if is_cached {
+                                            ui.label(
+                                                RichText::new("RAM OK")
+                                                    .size(11.0)
+                                                    .color(palette.meta_ok),
+                                            );
+                                        }
 
-                                            let pitch_enabled =
-                                                !self.stage_locked && !(is_cur && is_playing);
-                                            if ui
-                                                .add_enabled(
-                                                    pitch_enabled,
-                                                    egui::DragValue::new(&mut entry.pitch_semitones)
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.stage_locked,
+                                                        egui::DragValue::new(&mut entry.trim_r_db)
+                                                            .range(-12.0..=6.0)
+                                                            .speed(0.1)
+                                                            .prefix("VS ")
+                                                            .suffix(" dB"),
+                                                    )
+                                                    .changed()
+                                                    && is_cur
+                                                {
+                                                    updated_active_trim_db = Some(entry.trim_r_db);
+                                                }
+
+                                                let pitch_enabled =
+                                                    !self.stage_locked && !(is_cur && is_playing);
+                                                if ui
+                                                    .add_enabled(
+                                                        pitch_enabled,
+                                                        egui::DragValue::new(
+                                                            &mut entry.pitch_semitones,
+                                                        )
                                                         .range(
                                                             MIN_PITCH_SEMITONES
                                                                 ..=MAX_PITCH_SEMITONES,
@@ -2616,15 +3184,30 @@ impl LiveAudioApp {
                                                         .speed(0.15)
                                                         .prefix(t.pitch_drag_prefix)
                                                         .suffix(" st"),
-                                                )
-                                                .on_hover_text(t.pitch_drag_tooltip)
-                                                .changed()
-                                            {
-                                                updated_pitch_idx = Some(idx);
-                                            }
-                                        },
-                                    );
+                                                    )
+                                                    .on_hover_text(t.pitch_drag_tooltip)
+                                                    .changed()
+                                                {
+                                                    updated_pitch_idx = Some(idx);
+                                                }
+                                            },
+                                        );
+                                    }
                                 });
+
+                                if is_cue {
+                                    if let Some(cue_txt) = entry.cue_text() {
+                                        let preview = cue_txt.trim();
+                                        if !preview.is_empty() && preview != entry.title {
+                                            ui.label(
+                                                RichText::new(format!("\"{preview}\""))
+                                                    .italics()
+                                                    .size(11.5)
+                                                    .color(palette.text_secondary),
+                                            );
+                                        }
+                                    }
+                                }
                             });
 
                         match active_scroll_req {
@@ -2648,9 +3231,29 @@ impl LiveAudioApp {
                     }
                 });
 
+            if let Some(trim_l_db) = updated_active_trim_l_db {
+                if let Some(eng) = &mut self.engine {
+                    eng.send(AudioCommand::SetTrackTrimL(db_to_linear(trim_l_db)));
+                }
+            }
             if let Some(trim_db) = updated_active_trim_db {
                 if let Some(eng) = &mut self.engine {
                     eng.send(AudioCommand::SetTrackTrimR(db_to_linear(trim_db)));
+                }
+            }
+            if let Some(idx) = edit_cue_idx {
+                if let Some(entry) = self.queue.entries.get(idx) {
+                    if let Some(cue_text) = entry.cue_text() {
+                        self.cue_editor = Some(CueEditorState {
+                            editing_entry_id: Some(entry.id),
+                            title: entry.title.clone(),
+                            text: cue_text.to_string(),
+                            speaking_rate: entry.cue_speaking_rate(),
+                            insert_after_anchor: true,
+                            error_msg: None,
+                            focus_text_requested: true,
+                        });
+                    }
                 }
             }
             if let Some(idx) = updated_pitch_idx {
@@ -2861,10 +3464,287 @@ impl LiveAudioApp {
                     speech_text: String::new(),
                     target_sample_rate: self.current_sample_rate(),
                     language: self.language,
+                    speaking_rate: TTS_SPEAKING_RATE,
                 });
                 self.preload_tts_for_active_and_next();
             }
+            // Re-synthesize active/next L-only audio cues in the newly selected voice language.
+            if let Some(cur_idx) = self.queue.current_index {
+                if self
+                    .queue
+                    .entries
+                    .get(cur_idx)
+                    .is_some_and(|e| e.is_audio_cue())
+                    && !self.is_actively_playing()
+                {
+                    self.dispatch_entry_load(cur_idx, DecodePurpose::ArmOnly);
+                }
+            }
+            if let Some(next_idx) = self.queue.next_index() {
+                if self
+                    .queue
+                    .entries
+                    .get(next_idx)
+                    .is_some_and(|e| e.is_audio_cue())
+                {
+                    self.dispatch_entry_load(next_idx, DecodePurpose::PreloadOnly);
+                }
+            }
             self.persist_config();
+        }
+    }
+
+    /// Modal dialog for creating or editing a spoken L-only stage orientation cue (TTS).
+    fn render_cue_editor_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        palette: &StagePalette,
+        is_playing: bool,
+    ) {
+        if self.cue_editor.is_none() {
+            return;
+        }
+        let t = strings(self.language);
+        let has_existing_entries = !self.queue.entries.is_empty();
+
+        // Backdrop scrim to visually focus the modal and allow click-outside dismissal.
+        let screen_rect = ctx.screen_rect();
+        let mut dismiss_requested = false;
+        egui::Area::new(egui::Id::new("cue_editor_modal_scrim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen_rect.min)
+            .show(ctx, |ui| {
+                let resp = ui.allocate_response(screen_rect.size(), egui::Sense::click());
+                ui.painter().rect_filled(screen_rect, 0.0, palette.modal_scrim);
+                if resp.clicked() {
+                    dismiss_requested = true;
+                }
+            });
+
+        let is_editing = self
+            .cue_editor
+            .as_ref()
+            .is_some_and(|ed| ed.editing_entry_id.is_some());
+        let dialog_title = if is_editing {
+            t.cue_dialog_edit_title
+        } else {
+            t.cue_dialog_new_title
+        };
+
+        let mut open = true;
+        let mut submit_requested = false;
+
+        if let Some(editor) = self.cue_editor.as_mut() {
+            egui::Window::new(dialog_title)
+                .id(egui::Id::new("liveaudio_cue_editor_window"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .collapsible(false)
+                .resizable(false)
+                .fixed_size(Vec2::new(500.0, 0.0))
+                .open(&mut open)
+                .frame(
+                    egui::Frame::window(&ctx.style())
+                        .fill(palette.panel_bg)
+                        .stroke(egui::Stroke::new(1.2_f32, palette.border_strong))
+                        .inner_margin(egui::Margin::same(16))
+                        .corner_radius(10.0),
+                )
+                .show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
+
+                    ui.label(
+                        RichText::new(t.cue_dialog_subtitle)
+                            .size(12.5)
+                            .color(palette.text_secondary),
+                    );
+
+                    // Short label (optional)
+                    ui.label(
+                        RichText::new(t.cue_title_label)
+                            .strong()
+                            .size(13.0)
+                            .color(palette.text_primary),
+                    );
+                    ui.add_sized(
+                        Vec2::new(ui.available_width(), 32.0),
+                        egui::TextEdit::singleline(&mut editor.title)
+                            .hint_text(t.cue_title_placeholder),
+                    );
+
+                    // Full spoken orientation text
+                    ui.label(
+                        RichText::new(t.cue_text_label)
+                            .strong()
+                            .size(13.0)
+                            .color(palette.text_primary),
+                    );
+                    let text_resp = ui.add_sized(
+                        Vec2::new(ui.available_width(), 96.0),
+                        egui::TextEdit::multiline(&mut editor.text)
+                            .desired_rows(4)
+                            .hint_text(t.cue_text_placeholder),
+                    );
+                    if editor.focus_text_requested {
+                        text_resp.request_focus();
+                        editor.focus_text_requested = false;
+                    }
+                    if text_resp.changed() {
+                        editor.error_msg = None;
+                    }
+
+                    // Speaking speed selector (1.0x / 1.25x / 1.5x)
+                    ui.label(
+                        RichText::new(t.cue_speed_label)
+                            .strong()
+                            .size(13.0)
+                            .color(palette.text_primary),
+                    );
+                    ui.columns(3, |cols| {
+                        let options = [(1.0f32, "1.0x"), (1.25f32, "1.25x"), (1.5f32, "1.5x")];
+                        for (idx, (rate, lbl)) in options.into_iter().enumerate() {
+                            let selected = (editor.speaking_rate - rate).abs() < 0.05;
+                            let colors = if selected {
+                                palette.btn_cue
+                            } else {
+                                palette.btn_neutral
+                            };
+                            let w = cols[idx].available_width();
+                            let btn = egui::Button::new(
+                                RichText::new(lbl).strong().size(13.5).color(colors.fg),
+                            )
+                            .fill(colors.fill)
+                            .min_size(Vec2::new(w, 34.0));
+                            if cols[idx].add(btn).clicked() {
+                                editor.speaking_rate = rate;
+                            }
+                        }
+                    });
+
+                    // Insert position selector (only when inserting into a non-empty setlist)
+                    if !is_editing && has_existing_entries {
+                        ui.label(
+                            RichText::new(t.cue_insert_pos_label)
+                                .strong()
+                                .size(13.0)
+                                .color(palette.text_primary),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.radio_value(
+                                &mut editor.insert_after_anchor,
+                                true,
+                                t.cue_insert_after_current,
+                            );
+                            ui.radio_value(
+                                &mut editor.insert_after_anchor,
+                                false,
+                                t.cue_insert_at_end,
+                            );
+                        });
+                    }
+
+                    if !is_editing {
+                        ui.label(
+                            RichText::new(t.cue_default_pause_note)
+                                .size(11.5)
+                                .color(palette.text_muted),
+                        );
+                    }
+
+                    if let Some(err) = &editor.error_msg {
+                        egui::Frame::NONE
+                            .fill(palette.error_bg)
+                            .stroke(egui::Stroke::new(1.0_f32, palette.error_border))
+                            .corner_radius(6.0)
+                            .inner_margin(6.0)
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(err).size(12.5).color(palette.error_fg));
+                            });
+                    }
+
+                    ui.separator();
+
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let primary_lbl = if is_editing {
+                                t.cue_save_btn
+                            } else {
+                                t.cue_insert_btn
+                            };
+                            let save_btn = egui::Button::new(
+                                RichText::new(primary_lbl)
+                                    .strong()
+                                    .size(13.5)
+                                    .color(palette.btn_cue.fg),
+                            )
+                            .fill(palette.btn_cue.fill)
+                            .min_size(Vec2::new(136.0, 36.0));
+                            if ui.add(save_btn).clicked() {
+                                if editor.text.trim().is_empty() {
+                                    editor.error_msg = Some(t.cue_empty_text_err.to_string());
+                                } else {
+                                    submit_requested = true;
+                                }
+                            }
+
+                            let cancel_btn = egui::Button::new(
+                                RichText::new(t.cancel_btn)
+                                    .strong()
+                                    .size(13.5)
+                                    .color(palette.btn_neutral.fg),
+                            )
+                            .fill(palette.btn_neutral.fill)
+                            .min_size(Vec2::new(96.0, 36.0));
+                            if ui.add(cancel_btn).clicked() {
+                                dismiss_requested = true;
+                            }
+                        });
+                    });
+                });
+        }
+
+        if submit_requested {
+            if let Some(editor) = self.cue_editor.take() {
+                if let Some(edit_id) = editor.editing_entry_id {
+                    if let Some(idx) = self.queue.entries.iter().position(|e| e.id == edit_id) {
+                        if self.queue.update_audio_cue(
+                            idx,
+                            editor.title,
+                            editor.text,
+                            editor.speaking_rate,
+                        ) {
+                            if self.queue.current_index == Some(idx) && !is_playing {
+                                self.dispatch_entry_load(idx, DecodePurpose::ArmOnly);
+                            } else {
+                                self.dispatch_entry_load(idx, DecodePurpose::PreloadOnly);
+                            }
+                        }
+                    }
+                } else {
+                    let insert_after = if editor.insert_after_anchor {
+                        self.selected_list_index.or(self.queue.current_index)
+                    } else if !self.queue.entries.is_empty() {
+                        Some(self.queue.entries.len() - 1)
+                    } else {
+                        None
+                    };
+                    let (cue_idx, action) = self.queue.insert_audio_cue(
+                        editor.title,
+                        editor.text,
+                        editor.speaking_rate,
+                        insert_after,
+                        is_playing,
+                    );
+                    self.execute_queue_action(action);
+                    // Pre-synthesize the new cue in background so duration & RAM cache populate right away.
+                    if self.queue.current_index != Some(cue_idx) {
+                        self.dispatch_entry_load(cue_idx, DecodePurpose::PreloadOnly);
+                    }
+                    self.scroll_request = Some(SetlistScrollRequest::Reveal(cue_idx));
+                }
+            }
+        } else if !open || dismiss_requested {
+            self.cue_editor = None;
         }
     }
     /// Manage the secondary overlay video window (`eframe` Multi-Viewport) synchronized
@@ -3128,6 +4008,7 @@ impl eframe::App for LiveAudioApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_ipc(ctx);
         self.poll_decoder();
+        self.poll_probes();
         self.poll_pitch();
         self.poll_tts();
 
@@ -3233,12 +4114,15 @@ impl eframe::App for LiveAudioApp {
                         transport_state,
                         is_playing,
                     );
-                    self.render_right_setlist_column(&mut cols[1], &palette, is_playing);
+                    self.render_right_setlist_column(&mut cols[1], &palette, snap, is_playing);
                 });
             });
 
         // Settings modal dialog (Theme & Language).
         self.render_settings_dialog(ctx, &palette);
+
+        // Spoken L-only audio cue create/edit modal dialog.
+        self.render_cue_editor_dialog(ctx, &palette, is_playing);
 
         // Secondary overlay video window for .mp4 lyric playback (synced to WASAPI master clock).
         self.update_and_render_video_window(ctx, snap, transport_state, is_playing);

@@ -116,6 +116,7 @@ pub enum AudioCommand {
     /// Load and arm a track at frame 0 without starting playback.
     LoadActiveTrack {
         track: Arc<DecodedTrack>,
+        trim_l_linear: f32,
         trim_r_linear: f32,
         /// Optional pre-synthesized mono voice announcement played ONLY on L (Click) before frame 0.
         preroll_l: Option<Arc<Vec<f32>>>,
@@ -123,6 +124,7 @@ pub enum AudioCommand {
     /// Atomically load a track at frame 0 and begin click-free playback immediately.
     LoadAndPlay {
         track: Arc<DecodedTrack>,
+        trim_l_linear: f32,
         trim_r_linear: f32,
         /// Optional pre-synthesized mono voice announcement played ONLY on L (Click) before frame 0.
         preroll_l: Option<Arc<Vec<f32>>>,
@@ -138,6 +140,7 @@ pub enum AudioCommand {
     SetGainR(f32),
     SetMuteL(bool),
     SetMuteR(bool),
+    SetTrackTrimL(f32),
     SetTrackTrimR(f32),
     SetTrimTrailingSilence(bool),
     SetTestTone(TestToneChannel),

@@ -1,6 +1,6 @@
 [package]
 name = "liveaudio"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2021"
 authors = ["Diogo Tavares <tavareko@gmail.com>"]
 license-file = "LICENSE"
@@ -29,6 +29,7 @@ windows = { version = "0.59", features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Power",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Variant",
 ] }

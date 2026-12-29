@@ -11,9 +11,11 @@
 //! - Produces a mono `Arc<Vec<f32>>` resampled to the active WASAPI sample rate, routed
 //!   EXCLUSIVELY to channel L (Click) before frame 0 of the song.
 
+use crate::audio::{DecodedTrack, TrackMetadata};
 use crate::i18n::AppLanguage;
 use rubato::{FftFixedIn, Resampler};
 use std::f32::consts::PI;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -24,12 +26,49 @@ pub const TTS_SPEAKING_RATE: f64 = 1.5;
 /// Target peak level for spoken announcement on L (-5.0 dBFS ≈ 0.562 linear).
 const TTS_TARGET_PEAK: f32 = 0.562_341_33;
 
+/// Build a `DecodedTrack` for an L-only spoken stage cue (`R` is guaranteed identically `0.0`).
+///
+/// Safety guarantees (RN-01 / RN-07):
+/// - `right` contains exact `0.0` across all frames (zero bleed into FOH/PA).
+/// - `trimmed_end_frame == frames` so R-channel silence trimming never truncates the cue.
+pub fn build_left_only_cue_track(
+    title: &str,
+    samples_l: Arc<Vec<f32>>,
+    sample_rate: u32,
+) -> Arc<DecodedTrack> {
+    let frames = samples_l.len();
+    let sr = sample_rate.max(1);
+    let duration_sec = frames as f64 / sr as f64;
+    let right = Arc::new(vec![0.0f32; frames]);
+    Arc::new(DecodedTrack {
+        metadata: TrackMetadata {
+            path: PathBuf::new(),
+            title: title.to_string(),
+            codec: "TTS L".to_string(),
+            original_sample_rate: sr,
+            sample_rate: sr,
+            original_channels: 1,
+            duration_sec,
+            trimmed_duration_sec: duration_sec,
+            pitch_semitones: 0,
+            is_lossy: false,
+            was_resampled: false,
+            is_mono_warning: false,
+        },
+        left: samples_l,
+        right,
+        trimmed_end_frame: frames,
+    })
+}
+
 /// Request sent from the UI thread to `liveaudio-tts-worker`.
 pub struct TtsRequest {
     pub cache_key: String,
     pub speech_text: String,
     pub target_sample_rate: u32,
     pub language: AppLanguage,
+    /// Speech rate multiplier (`TTS_SPEAKING_RATE` = 1.5x for title prerolls; 1.0/1.25/1.5x for cues).
+    pub speaking_rate: f64,
 }
 
 /// Completed preroll buffer returned to the UI thread.
@@ -261,6 +300,7 @@ pub fn spawn_tts_worker() -> (Sender<TtsRequest>, Receiver<TtsResponse>) {
                         match engine.as_mut() {
                             Some(e) => {
                                 e.set_language(req.language);
+                                e.set_speaking_rate(req.speaking_rate);
                                 e.synthesize_mono_f32(&req.speech_text, req.target_sample_rate)
                                     .map(Arc::new)
                             }
@@ -269,7 +309,12 @@ pub fn spawn_tts_worker() -> (Sender<TtsRequest>, Receiver<TtsResponse>) {
                     }
                     #[cfg(not(windows))]
                     {
-                        let _ = (&req.speech_text, req.target_sample_rate, req.language);
+                        let _ = (
+                            &req.speech_text,
+                            req.target_sample_rate,
+                            req.language,
+                            req.speaking_rate,
+                        );
                         Err("TTS nativo disponível apenas no Windows.".to_string())
                     }
                 };
@@ -297,6 +342,7 @@ struct WinRtTtsEngine {
     synth: windows::Media::SpeechSynthesis::SpeechSynthesizer,
     com_initialized: bool,
     active_language: Option<AppLanguage>,
+    active_speaking_rate: Option<f64>,
 }
 
 #[cfg(windows)]
@@ -322,17 +368,29 @@ impl WinRtTtsEngine {
         let synth = SpeechSynthesizer::new()
             .map_err(|e| format!("Falha ao iniciar Windows SpeechSynthesizer: {e}"))?;
 
-        if let Ok(opts) = synth.Options() {
-            let _ = opts.SetSpeakingRate(TTS_SPEAKING_RATE);
-        }
-
         let mut engine = Self {
             synth,
             com_initialized,
             active_language: None,
+            active_speaking_rate: None,
         };
+        engine.set_speaking_rate(TTS_SPEAKING_RATE);
         engine.set_language(language);
         Ok(engine)
+    }
+
+    fn set_speaking_rate(&mut self, rate: f64) {
+        let clamped = rate.clamp(0.5, 2.5);
+        if self
+            .active_speaking_rate
+            .is_some_and(|cur| (cur - clamped).abs() < 1e-4)
+        {
+            return;
+        }
+        if let Ok(opts) = self.synth.Options() {
+            let _ = opts.SetSpeakingRate(clamped);
+            self.active_speaking_rate = Some(clamped);
+        }
     }
 
     fn set_language(&mut self, language: AppLanguage) {
@@ -691,6 +749,39 @@ mod tests {
             (buf1.len() * 4) / 1024,
             buf2.len() as f64 / 48_000.0,
             (buf2.len() * 4) / 1024,
+        );
+    }
+
+    #[test]
+    fn test_build_left_only_cue_track_has_strict_zero_right_channel() {
+        let samples = Arc::new(vec![0.25f32, -0.5, 0.4, 0.0, 0.1]);
+        let track = build_left_only_cue_track("Trocar violão", Arc::clone(&samples), 48_000);
+        assert_eq!(track.frame_count(), 5);
+        assert_eq!(track.trimmed_end_frame, 5);
+        assert_eq!(track.effective_frame_count(true), 5);
+        assert_eq!(track.effective_frame_count(false), 5);
+        assert!(
+            track.right.iter().all(|&s| s == 0.0),
+            "Cue right channel (PA) must be strictly 0.0"
+        );
+        assert_eq!(track.left.as_slice(), samples.as_slice());
+        assert!(!track.metadata.is_mono_warning);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_winrt_tts_synthesizes_full_stage_cue_at_1x_with_punctuation() {
+        let mut engine = WinRtTtsEngine::new(AppLanguage::PtBr)
+            .expect("WinRT SpeechSynthesizer should initialize");
+        engine.set_speaking_rate(1.0);
+        let samples = engine
+            .synthesize_mono_f32("Trocar violão para Ré, entrar no quatro - sem pausa", 48_000)
+            .expect("cue synthesis at 1.0x should succeed");
+        let track = build_left_only_cue_track("Troca de violão", Arc::new(samples), 48_000);
+        assert!(track.frame_count() > 24_000, "full cue sentence should produce >0.5s audio");
+        assert!(
+            track.right.iter().all(|&s| s == 0.0),
+            "synthesized cue must have zero PA bleed"
         );
     }
 }

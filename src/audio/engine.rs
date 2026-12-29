@@ -574,6 +574,7 @@ fn run_wasapi_thread(
             match cmd {
                 AudioCommand::LoadActiveTrack {
                     track: new_track,
+                    trim_l_linear,
                     trim_r_linear,
                     preroll_l,
                 } => {
@@ -588,12 +589,14 @@ fn run_wasapi_thread(
                     cursor_frame = 0;
                     preroll_cursor = 0;
                     auto_end_pending = false;
+                    dsp.set_track_trim_l(trim_l_linear);
                     dsp.set_track_trim_r(trim_r_linear);
                     telemetry.position_frames.store(0, Ordering::Relaxed);
                     telemetry.total_frames.store(total, Ordering::Relaxed);
                 }
                 AudioCommand::LoadAndPlay {
                     track: new_track,
+                    trim_l_linear,
                     trim_r_linear,
                     preroll_l,
                 } => {
@@ -608,6 +611,7 @@ fn run_wasapi_thread(
                     cursor_frame = 0;
                     preroll_cursor = 0;
                     auto_end_pending = false;
+                    dsp.set_track_trim_l(trim_l_linear);
                     dsp.set_track_trim_r(trim_r_linear);
                     telemetry.position_frames.store(0, Ordering::Relaxed);
                     telemetry.total_frames.store(total, Ordering::Relaxed);
@@ -655,6 +659,7 @@ fn run_wasapi_thread(
                 AudioCommand::SetGainR(g) => dsp.set_gain_r(g),
                 AudioCommand::SetMuteL(m) => dsp.set_mute_l(m),
                 AudioCommand::SetMuteR(m) => dsp.set_mute_r(m),
+                AudioCommand::SetTrackTrimL(t) => dsp.set_track_trim_l(t),
                 AudioCommand::SetTrackTrimR(t) => dsp.set_track_trim_r(t),
                 AudioCommand::SetTrimTrailingSilence(enabled) => {
                     trim_trailing_silence = enabled;

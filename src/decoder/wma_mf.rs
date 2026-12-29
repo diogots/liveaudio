@@ -171,3 +171,68 @@ pub fn decode_via_media_foundation(path: &Path) -> Result<RawDecodedAudio, Strin
 pub fn decode_via_media_foundation(_path: &Path) -> Result<RawDecodedAudio, String> {
     Err("Decodificação nativa WMA via Media Foundation está disponível apenas no Windows.".into())
 }
+
+/// Fast header-only duration probe via Windows Media Foundation (`MF_PD_DURATION`).
+/// Reads zero PCM samples (~1-3 ms per file, ~0 MB RAM).
+#[cfg(windows)]
+pub fn probe_duration_media_foundation(path: &Path) -> Result<f64, String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Media::MediaFoundation::{
+        MFCreateSourceReaderFromURL, MFShutdown, MFStartup, MF_PD_DURATION,
+        MF_SOURCE_READER_MEDIASOURCE, MF_VERSION, MFSTARTUP_NOSOCKET,
+    };
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+    struct ComMfGuard {
+        com_initialized: bool,
+    }
+    impl Drop for ComMfGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = MFShutdown();
+                if self.com_initialized {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    unsafe {
+        let com_hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let com_initialized = com_hr.is_ok();
+
+        MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)
+            .map_err(|e| format!("MFStartup falhou: {e}"))?;
+        let _guard = ComMfGuard { com_initialized };
+
+        let wide_path: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let reader = MFCreateSourceReaderFromURL(PCWSTR(wide_path.as_ptr()), None)
+            .map_err(|e| format!("Media Foundation não abriu arquivo para probe: {e}"))?;
+
+        let prop = reader
+            .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+            .map_err(|e| format!("MF_PD_DURATION indisponível: {e}"))?;
+
+        let ticks_100ns = u64::try_from(&prop)
+            .or_else(|_| i64::try_from(&prop).map(|v| v.max(0) as u64))
+            .map_err(|e| format!("Falha ao converter MF_PD_DURATION: {e}"))?;
+
+        let dur_sec = ticks_100ns as f64 / 10_000_000.0;
+        if dur_sec.is_finite() && dur_sec > 0.0 {
+            Ok(dur_sec)
+        } else {
+            Err("Duração MF inválida ou zero.".to_string())
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn probe_duration_media_foundation(_path: &Path) -> Result<f64, String> {
+    Err("Probe de duração via Media Foundation disponível apenas no Windows.".into())
+}

@@ -149,3 +149,129 @@ pub fn decode_via_symphonia(path: &Path) -> Result<RawDecodedAudio, String> {
         is_lossy,
     })
 }
+
+/// Fast header-only duration probe via `symphonia` (zero PCM decoding, ~0 MB RAM).
+/// Returns `Ok(duration_sec)` when the container header provides frame count / duration.
+pub fn probe_duration_symphonia(path: &Path) -> Result<f64, String> {
+    let file = File::open(path).map_err(|e| format!("Erro ao abrir arquivo: {e}"))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| format!("Formato não reconhecido pelo Symphonia: {e}"))?;
+
+    let format = probed.format;
+    let track = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL && t.codec_params.sample_rate.is_some())
+        .or_else(|| {
+            format
+                .tracks()
+                .iter()
+                .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        })
+        .ok_or_else(|| "Nenhuma trilha de áudio encontrada no arquivo.".to_string())?;
+
+    if let Some(n_frames) = track.codec_params.n_frames {
+        if n_frames > 0 {
+            if let Some(tb) = track.codec_params.time_base {
+                let t = tb.calc_time(n_frames);
+                let dur = t.seconds as f64 + t.frac;
+                if dur.is_finite() && dur > 0.0 {
+                    return Ok(dur);
+                }
+            }
+            if let Some(sr) = track.codec_params.sample_rate {
+                if sr > 0 {
+                    let dur = n_frames as f64 / sr as f64;
+                    if dur.is_finite() && dur > 0.0 {
+                        return Ok(dur);
+                    }
+                }
+            }
+        }
+    }
+
+    Err("Duração não disponível no cabeçalho Symphonia.".to_string())
+}
+
+/// Fast packet-header duration scan via `symphonia` without decoding PCM samples.
+/// Used only as a last-resort fallback for headerless VBR streams.
+pub fn probe_duration_symphonia_packet_scan(path: &Path) -> Result<f64, String> {
+    let file = File::open(path).map_err(|e| format!("Erro ao abrir arquivo: {e}"))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| format!("Formato não reconhecido pelo Symphonia: {e}"))?;
+
+    let mut format = probed.format;
+    let track = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL && t.codec_params.sample_rate.is_some())
+        .ok_or_else(|| "Nenhuma trilha de áudio encontrada no arquivo.".to_string())?;
+
+    let track_id = track.id;
+    let time_base = track.codec_params.time_base;
+    let sample_rate = track.codec_params.sample_rate.unwrap_or(0);
+
+    let mut total_dur_units: u64 = 0;
+    loop {
+        match format.next_packet() {
+            Ok(pkt) => {
+                if pkt.track_id() == track_id {
+                    total_dur_units = total_dur_units.saturating_add(pkt.dur());
+                }
+            }
+            Err(SymphoniaError::IoError(ref e))
+                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => continue,
+            Err(_) => break,
+        }
+    }
+
+    if total_dur_units == 0 {
+        return Err("Não foi possível calcular duração via pacotes.".to_string());
+    }
+
+    if let Some(tb) = time_base {
+        let t = tb.calc_time(total_dur_units);
+        let dur = t.seconds as f64 + t.frac;
+        if dur.is_finite() && dur > 0.0 {
+            return Ok(dur);
+        }
+    }
+    if sample_rate > 0 {
+        let dur = total_dur_units as f64 / sample_rate as f64;
+        if dur.is_finite() && dur > 0.0 {
+            return Ok(dur);
+        }
+    }
+
+    Err("Não foi possível converter duração via pacotes.".to_string())
+}

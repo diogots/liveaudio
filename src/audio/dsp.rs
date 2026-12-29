@@ -220,6 +220,7 @@ pub struct SplitLrProcessor {
     transport_ramp: CosineRamp,
     gain_l_target: f32,
     gain_r_target: f32,
+    track_trim_l: f32,
     track_trim_r: f32,
     mute_l: bool,
     mute_r: bool,
@@ -239,6 +240,7 @@ impl SplitLrProcessor {
             transport_ramp: CosineRamp::new(0.0),
             gain_l_target: 1.0,
             gain_r_target: 1.0,
+            track_trim_l: 1.0,
             track_trim_r: 1.0,
             mute_l: false,
             mute_r: false,
@@ -299,6 +301,11 @@ impl SplitLrProcessor {
         self.refresh_gain_targets();
     }
 
+    pub fn set_track_trim_l(&mut self, trim: f32) {
+        self.track_trim_l = trim.clamp(0.0, 2.0);
+        self.refresh_gain_targets();
+    }
+
     pub fn set_track_trim_r(&mut self, trim: f32) {
         self.track_trim_r = trim.clamp(0.0, 2.0);
         self.refresh_gain_targets();
@@ -324,7 +331,11 @@ impl SplitLrProcessor {
     }
 
     fn refresh_gain_targets(&mut self) {
-        let gl = if self.mute_l { 0.0 } else { self.gain_l_target };
+        let gl = if self.mute_l {
+            0.0
+        } else {
+            self.gain_l_target * self.track_trim_l
+        };
         let gr = if self.mute_r {
             0.0
         } else {
@@ -401,6 +412,25 @@ mod tests {
         }
         assert_eq!(max_l2, 0.0, "L channel must have zero crosstalk from R");
         assert!(max_r2 > 0.75, "R signal should pass cleanly");
+
+        // Verify per-cue L trim scales only L while keeping R identically 0.0.
+        proc.set_track_trim_l(0.5);
+        for _ in 0..4800 {
+            let _ = proc.process_frame(0.0, 0.0);
+        }
+        let mut trimmed_l = 0.0f32;
+        let mut trimmed_r = 0.0f32;
+        for i in 0..4800 {
+            let s = (TAU * 1000.0 * i as f32 / sr as f32).sin() * 0.8;
+            let (ol, or, _) = proc.process_frame(s, 0.0);
+            trimmed_l = trimmed_l.max(ol.abs());
+            trimmed_r = trimmed_r.max(or.abs());
+        }
+        assert!(
+            (trimmed_l - 0.4).abs() < 0.03,
+            "Expected L trimmed to ~0.4, got {trimmed_l}"
+        );
+        assert_eq!(trimmed_r, 0.0, "R channel must remain strictly 0.0 under L trim");
     }
 
     #[test]

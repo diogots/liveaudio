@@ -154,6 +154,20 @@ pub fn acquire_or_forward(cli_files: &[PathBuf]) -> InstanceRole {
     }
 }
 
+fn clean_windows_verbatim_path(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest.len() >= 4
+            && rest.is_char_boundary(4)
+            && rest[..4].eq_ignore_ascii_case(r"UNC\")
+        {
+            return format!(r"\\{}", &rest[4..]);
+        }
+        return rest.to_string();
+    }
+    raw.into_owned()
+}
+
 fn forward_to_primary(port_file: &PathBuf, files: &[PathBuf]) -> Result<(), String> {
     let port_str = fs::read_to_string(port_file)
         .map_err(|e| format!("IPC port file unreadable: {e}"))?;
@@ -173,12 +187,8 @@ fn forward_to_primary(port_file: &PathBuf, files: &[PathBuf]) -> Result<(), Stri
     } else {
         for path in files {
             let abs = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-            // Strip Windows extended-length prefix \\?\ for clean UI/Media Foundation paths.
-            let clean = abs
-                .to_string_lossy()
-                .strip_prefix(r"\\?\")
-                .map(str::to_string)
-                .unwrap_or_else(|| abs.to_string_lossy().into_owned());
+            // Strip Windows extended-length prefixes (\\?\ and \\?\UNC\) for clean UI/Media Foundation/network paths.
+            let clean = clean_windows_verbatim_path(&abs);
             writeln!(stream, "FILE:{clean}").map_err(|e| e.to_string())?;
         }
     }
@@ -274,5 +284,27 @@ mod tests {
             }
             _ => panic!("expected OpenFiles event"),
         }
+    }
+
+    #[test]
+    fn test_clean_windows_verbatim_path_preserves_unc_and_drive() {
+        assert_eq!(
+            clean_windows_verbatim_path(std::path::Path::new(r"\\?\C:\Shows\01.wav")),
+            r"C:\Shows\01.wav"
+        );
+        assert_eq!(
+            clean_windows_verbatim_path(std::path::Path::new(
+                r"\\?\UNC\PC-MESA\Shows\Sexta\01.mp3"
+            )),
+            r"\\PC-MESA\Shows\Sexta\01.mp3"
+        );
+        assert_eq!(
+            clean_windows_verbatim_path(std::path::Path::new(r"\\?\unc\nas\vs\setlist.json")),
+            r"\\nas\vs\setlist.json"
+        );
+        assert_eq!(
+            clean_windows_verbatim_path(std::path::Path::new(r"\\nas\vs\setlist.json")),
+            r"\\nas\vs\setlist.json"
+        );
     }
 }
