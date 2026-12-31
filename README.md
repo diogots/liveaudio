@@ -16,7 +16,7 @@
 
 <br/>
 
-[**⬇️ Baixar `liveaudio.exe` (v1.5.0 — 100% Portátil)**](https://github.com/diogots/liveaudio/releases/latest) • [**📖 Guia Rápido de Palco**](./docs/GUIA_DE_PALCO.md) • [**📋 Requisitos & Regras**](./docs/REQUISITOS.md) • [**💼 Licença Comercial**](./COMMERCIAL_LICENSE.md)
+[**⬇️ Baixar `liveaudio.exe` (v1.5.1 — 100% Portátil)**](https://github.com/diogots/liveaudio/releases/latest) • [**📖 Guia Rápido de Palco**](./docs/GUIA_DE_PALCO.md) • [**📋 Requisitos & Regras**](./docs/REQUISITOS.md) • [**💼 Licença Comercial**](./COMMERCIAL_LICENSE.md)
 
 </div>
 
@@ -168,7 +168,7 @@ flowchart LR
 
 ## ⬇️ Download e Uso Rápido
 
-1. Baixe **`liveaudio.exe`** na página de [**Releases (v1.5.0)**](https://github.com/diogots/liveaudio/releases/latest).
+1. Baixe **`liveaudio.exe`** na página de [**Releases (v1.5.1)**](https://github.com/diogots/liveaudio/releases/latest).
 2. Execute o `liveaudio.exe` *(na 1ª vez em outro PC, se o Windows SmartScreen aparecer, clique em **Mais informações → Executar assim mesmo**)*.
 3. Se quiser ajustar o **Tema** (*Seguir Sistema*, *Escuro* ou *Claro*) ou o **Idioma** (*Português-BR*, *English* ou *Español*), clique em **`⚙ Configurações`** no topo esquerdo.
 4. Selecione sua placa em **WASAPI Exclusive**, confira o cabeamento com **`TESTAR L (CLICK)`** e **`TESTAR R (VS)`**, escolha suas opções de automação (*Pular silêncio final*, *Anunciar nome no Click*, *Intervalo*) e adicione suas músicas.

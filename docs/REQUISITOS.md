@@ -1,9 +1,9 @@
-# Especificação de Requisitos de Software (ERS) — LiveAudio v1.5.0
+# Especificação de Requisitos de Software (ERS) — LiveAudio v1.5.1
 
 | Campo | Descrição |
 | :--- | :--- |
 | **Projeto** | **LiveAudio** — Player Desktop de VS em L/R para Show |
-| **Versão** | `1.5.0` |
+| **Versão** | `1.5.1` |
 | **Data** | `29/12/2026` |
 | **Referência** | [Termo de Abertura do Projeto](./TERMO_DE_ABERTURA.md) |
 

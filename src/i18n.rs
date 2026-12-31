@@ -115,8 +115,23 @@ pub struct Strings {
     pub add_cue_tooltip: &'static str,
     pub open_setlist_btn: &'static str,
     pub save_btn: &'static str,
+    pub export_pdf_btn: &'static str,
+    pub export_pdf_tooltip: &'static str,
     pub dialog_audio_video_filter: &'static str,
     pub dialog_setlist_filter: &'static str,
+    pub dialog_pdf_filter: &'static str,
+    pub pdf_col_number: &'static str,
+    pub pdf_col_song: &'static str,
+    pub pdf_pause_label: &'static str,
+    pub pdf_default_title: &'static str,
+    pub pdf_duration_label: &'static str,
+    pub pdf_page_word: &'static str,
+    pub pdf_no_songs_err: &'static str,
+    pub pdf_dialog_title: &'static str,
+    pub pdf_dialog_subtitle: &'static str,
+    pub pdf_dialog_show_title_label: &'static str,
+    pub pdf_dialog_show_title_placeholder: &'static str,
+    pub pdf_dialog_confirm_btn: &'static str,
     pub default_end_label: &'static str,
     pub end_behavior_stop: &'static str,
     pub end_behavior_segue: &'static str,
@@ -230,6 +245,10 @@ impl Strings {
     pub fn format_no_match(&self, query: &str) -> String {
         format!("{} \"{query}\"", self.no_match_prefix)
     }
+
+    pub fn format_pdf_page(&self, current: usize, total: usize) -> String {
+        format!("{} {current} {} {total}", self.pdf_page_word, self.of_word)
+    }
 }
 
 pub const fn strings(lang: AppLanguage) -> &'static Strings {
@@ -312,8 +331,23 @@ const PT_BR: Strings = Strings {
     add_cue_tooltip: "Inserir orientação falada (TTS) que sai exclusivamente no canal L (Click/Fone), sem vazar para o P.A.",
     open_setlist_btn: "Abrir Setlist",
     save_btn: "Salvar",
+    export_pdf_btn: "PDF",
+    export_pdf_tooltip: "Exportar lista de músicas para PDF (substitui orientações L por 'Pausa')",
     dialog_audio_video_filter: "Áudio / Vídeo VS",
     dialog_setlist_filter: "Setlist LiveAudio",
+    dialog_pdf_filter: "Documento PDF",
+    pdf_col_number: "#",
+    pdf_col_song: "Música",
+    pdf_pause_label: "Pausa",
+    pdf_default_title: "Repertório do Show",
+    pdf_duration_label: "Duração estimada:",
+    pdf_page_word: "Página",
+    pdf_no_songs_err: "Nenhuma música na playlist para exportar para PDF.",
+    pdf_dialog_title: "Exportar Playlist para PDF",
+    pdf_dialog_subtitle: "Informe o título do show que aparecerá no cabeçalho do PDF. Orientações L serão substituídas por 'Pausa'.",
+    pdf_dialog_show_title_label: "Título do show:",
+    pdf_dialog_show_title_placeholder: "Ex.: Show Sábado — Espaço Cultural",
+    pdf_dialog_confirm_btn: "Exportar PDF",
     default_end_label: "Padrão ao fim:",
     end_behavior_stop: "Pausar (Stop at End)",
     end_behavior_segue: "Auto-Próxima (Segue)",
@@ -466,8 +500,23 @@ const EN: Strings = Strings {
     add_cue_tooltip: "Insert a spoken TTS orientation cue routed exclusively to Channel L (Click/IEM) with zero bleed into P.A.",
     open_setlist_btn: "Open Setlist",
     save_btn: "Save",
+    export_pdf_btn: "PDF",
+    export_pdf_tooltip: "Export song list to PDF (replaces L audio cues with 'Pause')",
     dialog_audio_video_filter: "VS Audio / Video",
     dialog_setlist_filter: "LiveAudio Setlist",
+    dialog_pdf_filter: "PDF Document",
+    pdf_col_number: "#",
+    pdf_col_song: "Song",
+    pdf_pause_label: "Pause",
+    pdf_default_title: "Show Setlist",
+    pdf_duration_label: "Estimated duration:",
+    pdf_page_word: "Page",
+    pdf_no_songs_err: "No songs in the setlist to export to PDF.",
+    pdf_dialog_title: "Export Setlist to PDF",
+    pdf_dialog_subtitle: "Enter the show title for the PDF header. Channel L audio cues will be replaced with 'Pause'.",
+    pdf_dialog_show_title_label: "Show title:",
+    pdf_dialog_show_title_placeholder: "e.g. Saturday Show — Main Stage",
+    pdf_dialog_confirm_btn: "Export PDF",
     default_end_label: "Default at end:",
     end_behavior_stop: "Stop at End",
     end_behavior_segue: "Auto-Next (Segue)",
@@ -620,8 +669,23 @@ const ES: Strings = Strings {
     add_cue_tooltip: "Insertar una orientación hablada (TTS) que sale exclusivamente por el canal L (Click/IEM), sin fuga al P.A.",
     open_setlist_btn: "Abrir Setlist",
     save_btn: "Guardar",
+    export_pdf_btn: "PDF",
+    export_pdf_tooltip: "Exportar lista de canciones a PDF (reemplaza guías L por 'Pausa')",
     dialog_audio_video_filter: "Audio / Video VS",
     dialog_setlist_filter: "Setlist LiveAudio",
+    dialog_pdf_filter: "Documento PDF",
+    pdf_col_number: "#",
+    pdf_col_song: "Canción",
+    pdf_pause_label: "Pausa",
+    pdf_default_title: "Repertorio del Show",
+    pdf_duration_label: "Duración estimada:",
+    pdf_page_word: "Página",
+    pdf_no_songs_err: "No hay canciones en el setlist para exportar a PDF.",
+    pdf_dialog_title: "Exportar Playlist a PDF",
+    pdf_dialog_subtitle: "Ingresa el título del show para el encabezado del PDF. Las guías L se reemplazarán por 'Pausa'.",
+    pdf_dialog_show_title_label: "Título del show:",
+    pdf_dialog_show_title_placeholder: "Ej.: Show Sábado — Escenario Principal",
+    pdf_dialog_confirm_btn: "Exportar PDF",
     default_end_label: "Al terminar:",
     end_behavior_stop: "Pausar (Stop at End)",
     end_behavior_segue: "Auto-Siguiente (Segue)",
@@ -721,6 +785,23 @@ mod tests {
             assert!(!s.show_total_label.trim().is_empty());
             assert!(!s.show_remaining_label.trim().is_empty());
             assert!(!s.show_eta_label.trim().is_empty());
+            assert!(!s.export_pdf_btn.trim().is_empty());
+            assert!(!s.export_pdf_tooltip.trim().is_empty());
+            assert!(!s.dialog_pdf_filter.trim().is_empty());
+            assert!(!s.pdf_col_number.trim().is_empty());
+            assert!(!s.pdf_col_song.trim().is_empty());
+            assert!(!s.pdf_pause_label.trim().is_empty());
+            assert!(!s.pdf_default_title.trim().is_empty());
+            assert!(!s.pdf_duration_label.trim().is_empty());
+            assert!(!s.pdf_page_word.trim().is_empty());
+            assert!(!s.pdf_no_songs_err.trim().is_empty());
+            assert!(!s.pdf_dialog_title.trim().is_empty());
+            assert!(!s.pdf_dialog_subtitle.trim().is_empty());
+            assert!(!s.pdf_dialog_show_title_label.trim().is_empty());
+            assert!(!s.pdf_dialog_show_title_placeholder.trim().is_empty());
+            assert!(!s.pdf_dialog_confirm_btn.trim().is_empty());
+            let page_str = s.format_pdf_page(1, 3);
+            assert!(page_str.contains("1") && page_str.contains("3"));
 
             let h_all = s.format_setlist_heading(12, 12, false);
             assert!(h_all.contains("12"), "heading missing total count: {h_all}");

@@ -15,6 +15,7 @@ mod config;
 mod decoder;
 mod i18n;
 mod ipc;
+mod pdf_export;
 mod setlist;
 mod theme;
 mod tts;
@@ -33,6 +34,9 @@ use crate::audio::{
 use crate::config::AppConfig;
 use crate::i18n::{strings, AppLanguage};
 use crate::ipc::{InstanceRole, IpcEvent, SingleInstanceGuard};
+use crate::pdf_export::{
+    export_playlist_to_pdf_file, resolve_pdf_title, suggested_pdf_filename_from_title,
+};
 use crate::setlist::{
     compute_eta_hh_mm, format_duration_hms, local_time_hms, EndBehavior, QueueAction, ShowQueue,
     DEFAULT_CUE_SPEAKING_RATE,
@@ -108,6 +112,11 @@ struct CueEditorState {
     focus_text_requested: bool,
 }
 
+struct PdfExportDialogState {
+    title: String,
+    focus_input_requested: bool,
+}
+
 struct PendingSegueGap {
     entry_id: u64,
     fire_at: Instant,
@@ -135,6 +144,7 @@ struct LiveAudioApp {
     show_soundcheck_panel: bool,
     show_settings_dialog: bool,
     cue_editor: Option<CueEditorState>,
+    pdf_export_dialog: Option<PdfExportDialogState>,
     theme: AppTheme,
     language: AppLanguage,
     stage_locked: bool,
@@ -269,6 +279,7 @@ impl LiveAudioApp {
             show_soundcheck_panel: saved_cfg.show_soundcheck_panel,
             show_settings_dialog: false,
             cue_editor: None,
+            pdf_export_dialog: None,
             theme: saved_cfg.theme,
             language: saved_cfg.language,
             stage_locked: false,
@@ -1386,9 +1397,12 @@ impl LiveAudioApp {
     fn handle_shortcuts(&mut self, ctx: &egui::Context, state: TransportState) {
         let is_playing = state != TransportState::Stopped;
 
-        // While a modal dialog (Settings or Cue Editor) is open, only allow emergency Panic Stop
-        // (F12 always, Esc when playing) or closing the dialog with Esc when stopped.
-        if self.show_settings_dialog || self.cue_editor.is_some() {
+        // While a modal dialog (Settings, Cue Editor or PDF Export) is open, only allow emergency
+        // Panic Stop (F12 always, Esc when playing) or closing the dialog with Esc when stopped.
+        if self.show_settings_dialog
+            || self.cue_editor.is_some()
+            || self.pdf_export_dialog.is_some()
+        {
             let (esc, f12) = ctx.input(|i| {
                 (
                     i.key_pressed(egui::Key::Escape),
@@ -1407,6 +1421,7 @@ impl LiveAudioApp {
             } else if esc {
                 self.show_settings_dialog = false;
                 self.cue_editor = None;
+                self.pdf_export_dialog = None;
             }
             return;
         }
@@ -2513,6 +2528,30 @@ impl LiveAudioApp {
                             self.last_error = None;
                         }
                     }
+                }
+
+                let has_exportable_songs = self.queue.entries.iter().any(|e| !e.is_audio_cue());
+                if vector_text_button(
+                    ui,
+                    palette,
+                    IconKind::ExportPdf,
+                    t.export_pdf_btn,
+                    Vec2::new(78.0, 38.0),
+                    palette.btn_neutral,
+                    has_exportable_songs,
+                )
+                .on_hover_text(t.export_pdf_tooltip)
+                .clicked()
+                {
+                    let initial_title = resolve_pdf_title(
+                        &self.queue.name,
+                        self.last_setlist_path.as_deref(),
+                        self.language,
+                    );
+                    self.pdf_export_dialog = Some(PdfExportDialogState {
+                        title: initial_title,
+                        focus_input_requested: true,
+                    });
                 }
             });
 
@@ -3747,6 +3786,137 @@ impl LiveAudioApp {
             self.cue_editor = None;
         }
     }
+
+    /// Modal dialog requesting the show title before exporting the setlist to PDF.
+    fn render_pdf_export_dialog(&mut self, ctx: &egui::Context, palette: &StagePalette) {
+        if self.pdf_export_dialog.is_none() {
+            return;
+        }
+        let t = strings(self.language);
+
+        let screen_rect = ctx.screen_rect();
+        let mut dismiss_requested = false;
+        egui::Area::new(egui::Id::new("pdf_export_modal_scrim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen_rect.min)
+            .show(ctx, |ui| {
+                let resp = ui.allocate_response(screen_rect.size(), egui::Sense::click());
+                ui.painter().rect_filled(screen_rect, 0.0, palette.modal_scrim);
+                if resp.clicked() {
+                    dismiss_requested = true;
+                }
+            });
+
+        let mut open = true;
+        let mut submit_requested = false;
+
+        if let Some(dlg) = self.pdf_export_dialog.as_mut() {
+            egui::Window::new(t.pdf_dialog_title)
+                .id(egui::Id::new("liveaudio_pdf_export_window"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .collapsible(false)
+                .resizable(false)
+                .fixed_size(Vec2::new(460.0, 0.0))
+                .open(&mut open)
+                .frame(
+                    egui::Frame::window(&ctx.style())
+                        .fill(palette.panel_bg)
+                        .stroke(egui::Stroke::new(1.2_f32, palette.border_strong))
+                        .inner_margin(egui::Margin::same(16))
+                        .corner_radius(10.0),
+                )
+                .show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
+
+                    ui.label(
+                        RichText::new(t.pdf_dialog_subtitle)
+                            .size(12.5)
+                            .color(palette.text_secondary),
+                    );
+
+                    ui.label(
+                        RichText::new(t.pdf_dialog_show_title_label)
+                            .strong()
+                            .size(13.0)
+                            .color(palette.text_primary),
+                    );
+
+                    let input_resp = ui.add_sized(
+                        Vec2::new(ui.available_width(), 34.0),
+                        egui::TextEdit::singleline(&mut dlg.title)
+                            .hint_text(t.pdf_dialog_show_title_placeholder),
+                    );
+                    if dlg.focus_input_requested {
+                        input_resp.request_focus();
+                        dlg.focus_input_requested = false;
+                    }
+                    if input_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit_requested = true;
+                    }
+
+                    ui.separator();
+
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let confirm_btn = egui::Button::new(
+                                RichText::new(t.pdf_dialog_confirm_btn)
+                                    .strong()
+                                    .size(13.5)
+                                    .color(palette.btn_primary.fg),
+                            )
+                            .fill(palette.btn_primary.fill)
+                            .min_size(Vec2::new(128.0, 36.0));
+                            if ui.add(confirm_btn).clicked() {
+                                submit_requested = true;
+                            }
+
+                            let cancel_btn = egui::Button::new(
+                                RichText::new(t.cancel_btn)
+                                    .strong()
+                                    .size(13.5)
+                                    .color(palette.btn_neutral.fg),
+                            )
+                            .fill(palette.btn_neutral.fill)
+                            .min_size(Vec2::new(96.0, 36.0));
+                            if ui.add(cancel_btn).clicked() {
+                                dismiss_requested = true;
+                            }
+                        });
+                    });
+                });
+        }
+
+        if submit_requested {
+            if let Some(dlg) = self.pdf_export_dialog.take() {
+                let final_title = if dlg.title.trim().is_empty() {
+                    t.pdf_default_title.to_string()
+                } else {
+                    dlg.title.trim().to_string()
+                };
+                let default_file = suggested_pdf_filename_from_title(&final_title);
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name(&default_file)
+                    .add_filter(t.dialog_pdf_filter, &["pdf"])
+                    .save_file()
+                {
+                    if let Err(e) = export_playlist_to_pdf_file(
+                        &path,
+                        &self.queue.entries,
+                        final_title,
+                        self.language,
+                        self.trim_trailing_silence,
+                    ) {
+                        self.last_error = Some(e);
+                    } else {
+                        self.last_error = None;
+                    }
+                }
+            }
+        } else if !open || dismiss_requested {
+            self.pdf_export_dialog = None;
+        }
+    }
     /// Manage the secondary overlay video window (`eframe` Multi-Viewport) synchronized
     /// to the WASAPI audio master clock:
     /// - Opens automatically (AlwaysOnTop) when an `.mp4` with video enabled starts playing.
@@ -4123,6 +4293,9 @@ impl eframe::App for LiveAudioApp {
 
         // Spoken L-only audio cue create/edit modal dialog.
         self.render_cue_editor_dialog(ctx, &palette, is_playing);
+
+        // Show title modal dialog before PDF export.
+        self.render_pdf_export_dialog(ctx, &palette);
 
         // Secondary overlay video window for .mp4 lyric playback (synced to WASAPI master clock).
         self.update_and_render_video_window(ctx, snap, transport_state, is_playing);

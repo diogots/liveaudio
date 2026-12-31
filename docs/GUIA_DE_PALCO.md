@@ -1,4 +1,4 @@
-# Guia Rápido de Palco & Soundcheck — LiveAudio v1.5.0
+# Guia Rápido de Palco & Soundcheck — LiveAudio v1.5.1
 
 Manual prático para preparar o notebook Windows, conferir o isolamento **L (Click) / R (VS)** na passagem de som e operar o show 100% pelo teclado ou touchscreen com máxima segurança.
 

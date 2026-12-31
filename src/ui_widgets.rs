@@ -27,6 +27,7 @@ pub enum IconKind {
     Settings,
     AudioCue,
     Edit,
+    ExportPdf,
 }
 
 /// Draw a crisp geometric vector icon inside `rect`.
@@ -257,6 +258,55 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, kind: IconKind, color: Co
             );
             painter.line_segment([tip, Pos2::new(c.x - r * 0.58, c.y + r * 0.26)], thin);
             painter.line_segment([tip, Pos2::new(c.x - r * 0.26, c.y + r * 0.58)], thin);
+        }
+        IconKind::ExportPdf => {
+            // Crisp folded-corner document icon with two lines representing a printable setlist PDF
+            let left = c.x - r * 0.72;
+            let right = c.x + r * 0.72;
+            let top = c.y - r * 0.88;
+            let bottom = c.y + r * 0.88;
+            let fold = r * 0.44;
+            let outline = [
+                Pos2::new(left, bottom),
+                Pos2::new(left, top),
+                Pos2::new(right - fold, top),
+                Pos2::new(right, top + fold),
+                Pos2::new(right, bottom),
+                Pos2::new(left, bottom),
+            ];
+            for seg in outline.windows(2) {
+                painter.line_segment([seg[0], seg[1]], thin);
+            }
+            // Folded corner crease
+            painter.line_segment(
+                [
+                    Pos2::new(right - fold, top),
+                    Pos2::new(right - fold, top + fold),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(right - fold, top + fold),
+                    Pos2::new(right, top + fold),
+                ],
+                thin,
+            );
+            // Document lines
+            painter.line_segment(
+                [
+                    Pos2::new(left + r * 0.28, c.y + r * 0.02),
+                    Pos2::new(right - r * 0.28, c.y + r * 0.02),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(left + r * 0.28, c.y + r * 0.42),
+                    Pos2::new(right - r * 0.44, c.y + r * 0.42),
+                ],
+                thin,
+            );
         }
     }
 }
